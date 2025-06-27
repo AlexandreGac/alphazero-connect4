@@ -1,6 +1,6 @@
 use burn::{module::Module, prelude::Backend, record::{FullPrecisionSettings, NamedMpkFileRecorder, Recorder}};
 
-use crate::{agent::AlphaZero, validation::{play_one_game, Player}};
+use crate::{agent::AlphaZero, connect4::Connect4, tree::MCTree, validation::{play_one_game, Player}};
 
 pub fn play_against_model<B: Backend>(model_path: &String) {
     let record = NamedMpkFileRecorder::<FullPrecisionSettings>::new()
@@ -9,9 +9,10 @@ pub fn play_against_model<B: Backend>(model_path: &String) {
 
     let model = AlphaZero::<B>::new().load_record(record);
 
+    
     println!("==== Game starts ====");
     let human_player = Player::Human;
-    let ai_player = Player::Model(model);
+    let ai_player = Player::Model(model.clone());
     
     let human_start = false;
     let result = if human_start {
@@ -28,8 +29,8 @@ pub fn play_against_model<B: Backend>(model_path: &String) {
         println!("Model Win!");
     }
 
-    /*
-    let mut exploration_tree = MCTree::init(&model, game);
+    
+    let mut exploration_tree = MCTree::init(&model, Connect4::new());
     let improved_policy = exploration_tree.monte_carlo_tree_search(&model);
 
     println!("MCTS complete. Launching visualizer...");
@@ -37,5 +38,5 @@ pub fn play_against_model<B: Backend>(model_path: &String) {
         eprintln!("Failed to run viewer: {}", e);
     }
     println!("Viewer closed.");
-    println!("Improved policy: {improved_policy:?}");*/
+    println!("Improved policy: {improved_policy:?}");
 }

@@ -6,7 +6,7 @@ use crossbeam_channel::Sender;
 use crate::connect4::Connect4;
 use crate::agent::AlphaZero;
 use crate::parameters::{C_PUCT, NUM_SIMULATIONS, TEMPERATURE};
-use crate::training::{InferenceRequest, InferenceResult};
+use crate::training::{InferenceRequest, InferenceResult, PriorsCache};
 use crate::viewer;
 
 pub struct MCTree {
@@ -37,6 +37,26 @@ impl MCTree {
             policy,
             visits: [0.0; 7],
             scores: [0.0; 7]
+        }
+    }
+
+    pub fn init_parallel(sender: &Sender<InferenceRequest>, cache: &PriorsCache, game: &Connect4) -> Self {
+        let cache_reader = cache.read().expect("Impossible to acquire read lock!");
+        if let Some(entry) = cache_reader.get(&game.get_state()) {
+            Self::new(entry.policy, game)
+        }
+        else {
+            // TRES IMPORTANT POUR PERMETTRE L'ECRITURE ET LE RENVOI DES REPONSES
+            drop(cache_reader);
+
+            let (response_sender, response_receiver) = crossbeam_channel::bounded(1);
+            sender.send(InferenceRequest {
+                state: game.clone(),
+                response_sender: response_sender,
+            }).expect("Failed to send request!");
+
+            let InferenceResult { policy, .. } = response_receiver.recv().expect("No result provided!");
+            Self::new(policy, game)
         }
     }
 
@@ -116,12 +136,6 @@ impl MCTree {
         }
     }
 
-    pub fn traverse(&mut self, action: usize) -> &mut Self {
-        self.nodes[action]
-            .as_mut()
-            .expect("Attempted to traverse to a non-existent child node.")
-    }
-
     pub fn traverse_new(mut self, action: usize) -> Self {
         let new_tree_data = self.nodes[action].take()
             .expect("Attempted to traverse to a non-existent child node.");
@@ -155,9 +169,9 @@ impl MCTree {
     }
 
 
-    pub fn parallel_monte_carlo_tree_search<B: Backend>(&mut self, sender: &Sender<InferenceRequest<B>>) -> [f32; 7] {
+    pub fn parallel_monte_carlo_tree_search(&mut self, sender: &Sender<InferenceRequest>, cache: &PriorsCache) -> [f32; 7] {
         for _i in 1..=NUM_SIMULATIONS{
-            self.parallel_simulation(sender);
+            self.parallel_simulation(sender, cache);
         }
         let weights = self.visits.iter().map(|n| n.powf(1.0 / TEMPERATURE));
         let weights_sum = weights.clone().sum::<f32>();
@@ -166,7 +180,7 @@ impl MCTree {
         improved_policy.try_into().unwrap()
     }
 
-    fn parallel_simulation<B: Backend>(&mut self, sender: &Sender<InferenceRequest<B>>) -> f32 {
+    fn parallel_simulation(&mut self, sender: &Sender<InferenceRequest>, cache: &PriorsCache) -> f32 {
         let mut max_value = f32::NEG_INFINITY;
         let mut max_index = 0;
 
@@ -184,10 +198,10 @@ impl MCTree {
         }
 
         let value = if let Some(node) = &mut self.nodes[max_index] {
-            -node.parallel_simulation(sender)
+            -node.parallel_simulation(sender, cache)
         }
         else {
-            -self.parallel_expand(sender, max_index)
+            -self.parallel_expand(sender, cache, max_index)
         };
 
         self.scores[max_index] += value;
@@ -195,21 +209,30 @@ impl MCTree {
         value
     }
 
-    fn parallel_expand<B: Backend>(&mut self, sender: &Sender<InferenceRequest<B>>, max_index: usize) -> f32 {
+    fn parallel_expand(&mut self, sender: &Sender<InferenceRequest>, cache: &PriorsCache, max_index: usize) -> f32 {
         let mut leaf_state = self.state.clone();
         let action = max_index;
         match leaf_state.play(action) {
             Ok("Game in progress") => {
-                let (response_sender, response_receiver) = crossbeam_channel::bounded(1);
-                sender.send(InferenceRequest {
-                    state: leaf_state.to_tensor(),
-                    response_sender: response_sender,
-                }).expect("Failed to send request!");
+                let cache_reader = cache.read().expect("Impossible to acquire read lock!");
+                if let Some(entry) = cache_reader.get(&leaf_state.get_state()) {
+                    self.nodes[max_index] = Some(Box::new(Self::new(entry.policy, &leaf_state)));
+                    entry.value
+                }
+                else {
+                    // TRES IMPORTANT POUR PERMETTRE L'ECRITURE ET LE RENVOI DES REPONSES
+                    drop(cache_reader);
 
-                let InferenceResult { policy, value } = response_receiver.recv().expect("No result provided!");
-                self.nodes[max_index] = Some(Box::new(Self::new(policy, &leaf_state)));
+                    let (response_sender, response_receiver) = crossbeam_channel::bounded(1);
+                    sender.send(InferenceRequest {
+                        state: leaf_state.clone(),
+                        response_sender: response_sender,
+                    }).expect("Failed to send request!");
 
-                value
+                    let InferenceResult { policy, value } = response_receiver.recv().expect("No result provided!");
+                    self.nodes[max_index] = Some(Box::new(Self::new(policy, &leaf_state)));
+                    value
+                }
             }
             Ok("Draw") => 0.0,
             Ok(_) => -1.0,

@@ -3,7 +3,7 @@ use burn::prelude::*;
 
 #[derive(Clone)]
 pub struct Connect4 {
-    board: [[f32; 6]; 7],
+    board: [[i32; 6]; 7],
     total_moves: usize,
     turn: f32
 }
@@ -11,7 +11,7 @@ pub struct Connect4 {
 impl Connect4 {
     pub fn new() -> Self {
         return Self {
-            board: [[0.0; 6]; 7],
+            board: [[0; 6]; 7],
             total_moves: 0,
             turn: 1.0
         }
@@ -19,7 +19,7 @@ impl Connect4 {
 
     fn won(&self, col: usize, row: usize) -> bool {
         let player = self.board[col][row];
-        if player == 0.0 {
+        if player == 0 {
             return false;
         }
 
@@ -62,8 +62,8 @@ impl Connect4 {
         }
 
         for row in 0..6 {
-            if self.board[column][row] == 0.0 {
-                self.board[column][row] = self.turn;
+            if self.board[column][row] as f32 == 0.0 {
+                self.board[column][row] = self.turn as i32;
                 self.total_moves += 1;
 
                 if self.won(column, row) {
@@ -90,7 +90,7 @@ impl Connect4 {
     pub fn get_legal_moves(&self) -> Vec<usize> {
         let mut moves = vec![];
         for column in 0..7 {
-            if self.board[column][5] == 0.0 {
+            if self.board[column][5] == 0 {
                 moves.push(column);
             }
         }
@@ -105,11 +105,15 @@ impl Connect4 {
         self.turn
     }
 
+    pub fn get_state(&self) -> [[i32; 6]; 7] {
+        self.board
+    }
+
     pub fn to_tensor<B: Backend>(&self) -> Tensor<B, 4> {
         let mut tensor_data = [[[[0.0f32; 6]; 7]; 2]; 1]; // Two channels
 
-        let my_piece = self.turn;
-        let opponent_piece = -self.turn;
+        let my_piece = self.turn as i32;
+        let opponent_piece = -self.turn as i32;
 
         for c in 0..7 {
             for r in 0..6 {
@@ -139,7 +143,7 @@ impl fmt::Display for Connect4 {
             write!(f, "  │ ")?;
             for column in 0..7 {
                 let piece = self.board[column][row];
-                let symbol = match piece as i32 {
+                let symbol = match piece {
                     1 => 'X',
                     -1 => 'O',
                     _ => '·',
