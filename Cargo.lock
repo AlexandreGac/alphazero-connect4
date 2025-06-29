@@ -2710,6 +2710,7 @@ dependencies = [
  "crossbeam-channel",
  "crossterm 0.29.0",
  "rand 0.9.1",
+ "rand_distr",
  "ratatui",
  "rayon",
 ]

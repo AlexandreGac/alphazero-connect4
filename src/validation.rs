@@ -26,7 +26,7 @@ pub fn play_one_game<B: Backend>(player1: &Player<B>, player2: &Player<B>, num_s
 
         let action_index = match current_player {
             Player::Model(model) => {
-                let mut search_tree = MCTree::init(model, game.clone());
+                let mut search_tree = MCTree::init(model, game.clone(), false);
                 let improved_policy = search_tree.monte_carlo_tree_search(model);
 
                 if game.get_total_moves() >= num_stochastic_moves {
@@ -114,13 +114,13 @@ pub fn play_one_game<B: Backend>(player1: &Player<B>, player2: &Player<B>, num_s
     }
 }
 
-enum ParallelPlayer {
+pub enum ParallelPlayer {
     Model(Sender<InferenceRequest>, PriorsCache),
     Greedy,
-    Random,
+    Random
 }
 
-fn play_parallel_game(player1: &ParallelPlayer, player2: &ParallelPlayer, num_stochastic_moves: usize) -> f32 {
+pub fn play_parallel_game(player1: &ParallelPlayer, player2: &ParallelPlayer, num_stochastic_moves: usize) -> f32 {
     let mut game = Connect4::new();
     let mut rng = rand::rng();
     let players = [player1, player2];
@@ -131,7 +131,7 @@ fn play_parallel_game(player1: &ParallelPlayer, player2: &ParallelPlayer, num_st
 
         let action_index = match current_player {
             ParallelPlayer::Model(sender, cache) => {
-                let mut search_tree = MCTree::init_parallel(sender, cache, &game);
+                let mut search_tree = MCTree::init_parallel(sender, cache, &game, false);
                 let improved_policy = search_tree.parallel_monte_carlo_tree_search(sender, cache);
 
                 if game.get_total_moves() >= num_stochastic_moves {
@@ -179,54 +179,12 @@ fn play_parallel_game(player1: &ParallelPlayer, player2: &ParallelPlayer, num_st
                 let player_name = match current_player {
                     ParallelPlayer::Model(_, _) => "MCTS AI",
                     ParallelPlayer::Greedy => "Greedy Bot",
-                    ParallelPlayer::Random => "Random Bot",
+                    ParallelPlayer::Random => "Random Bot"
                 };
                 panic!("{} played an illegal move!", player_name);
             }
             Ok(_) => continue,
         }
-    }
-}
-
-pub fn validate_model<B: Backend>(old_model: AlphaZero<B>, new_model: AlphaZero<B>) -> bool {
-    println!("--- Starting Validation ---");
-    let mut new_model_wins = 0.0;
-    let mut draws = 0.0;
-
-    let old_player = Player::Model(old_model);
-    let new_player = Player::Model(new_model);
-    
-    for i in 0..VALIDATION_GAMES {
-        let result = if i % 2 == 0 {
-            play_one_game(&new_player, &old_player, 6)
-        } else {
-            -play_one_game(&old_player, &new_player, 6)
-        };
-
-        if result > 0.0 {
-            new_model_wins += 1.0;
-        } else if result == 0.0 {
-            draws += 1.0;
-        }
-    }
-
-    let win_rate = (new_model_wins + draws / 2.0) / VALIDATION_GAMES as f32;
-    let old_model_wins = VALIDATION_GAMES as f32 - new_model_wins - draws;
-    let model_win_rate = new_model_wins / VALIDATION_GAMES as f32;
-    let draw_rate = draws / VALIDATION_GAMES as f32;
-    let loss_rate = old_model_wins / VALIDATION_GAMES as f32;
-
-    println!("Validation complete. New model win rate: {:.2}%", win_rate * 100.0);
-    println!("  - New Model Wins:   {} ({:.2}%)", new_model_wins, model_win_rate * 100.0);
-    println!("  - Old Model Wins:   {} ({:.2}%)", old_model_wins, loss_rate * 100.0);
-    println!("  - Draws:            {} ({:.2}%)", draws, draw_rate * 100.0);
-
-    if win_rate > WIN_RATE_THRESHOLD {
-        println!("New model is better. Accepting update.");
-        true
-    } else {
-        println!("New model is not better. Rejecting update.");
-        false
     }
 }
 
@@ -303,52 +261,49 @@ pub fn validate_model_parallel<B: Backend>(old_model: AlphaZero<B>, new_model: A
     }
 }
 
-pub fn evaluate_model<B: Backend>(model: AlphaZero<B>) {
+pub fn evaluate_model_parallel<B: Backend>(player_1: &Player<B>, player_2: &Player<B>) {
     println!("--- Starting Evaluation ---");
-    let mut model_wins = 0.0;
-    let mut draws = 0.0;
+    let (sender_1, receiver_1) = crossbeam_channel::unbounded::<InferenceRequest>();
+    let (sender_2, receiver_2) = crossbeam_channel::unbounded::<InferenceRequest>();
+    let cache_1: PriorsCache = Arc::new(RwLock::new(HashMap::new()));
+    let cache_2: PriorsCache = Arc::new(RwLock::new(HashMap::new()));
 
-    let ai_player = Player::Model(model);
-    let greedy_player = Player::Greedy;
-    
-    for i in 0..EVALUATION_GAMES {
-        let result = if i % 2 == 0 {
-            play_one_game(&ai_player, &greedy_player, 0)
-        } else {
-            -play_one_game(&greedy_player, &ai_player, 0)
-        };
-
-        if result > 0.0 {
-            model_wins += 1.0;
-        } else if result == 0.0 {
-            draws += 1.0;
+    let parallel_player_1 = match player_1 {
+        Player::Model(_) => {
+            ParallelPlayer::Model(sender_1, Arc::clone(&cache_1))
         }
-    }
+        Player::Greedy => {
+            drop(sender_1);
+            ParallelPlayer::Greedy
+        },
+        Player::Random => {
+            drop(sender_1);
+            ParallelPlayer::Random
+        },
+        _ => panic!("Unable to compute winrate of this player!")
+    };
 
-    let greedy_bot_wins = EVALUATION_GAMES as f32 - model_wins - draws;
-    let model_win_rate = model_wins / EVALUATION_GAMES as f32;
-    let draw_rate = draws / EVALUATION_GAMES as f32;
-    let loss_rate = greedy_bot_wins / EVALUATION_GAMES as f32;
-
-    println!("Evaluation Complete. Results over {} games:", EVALUATION_GAMES);
-    println!("  - Model Wins:       {} ({:.2}%)", model_wins, model_win_rate * 100.0);
-    println!("  - Greedy Wins:      {} ({:.2}%)", greedy_bot_wins, loss_rate * 100.0);
-    println!("  - Draws:            {} ({:.2}%)", draws, draw_rate * 100.0);
-}
-
-pub fn evaluate_model_parallel<B: Backend>(model: AlphaZero<B>) {
-    println!("--- Starting Evaluation ---");
-    let (sender, receiver) = crossbeam_channel::unbounded::<InferenceRequest>();
-    let cache: PriorsCache = Arc::new(RwLock::new(HashMap::new()));
-
-    let greedy_player = ParallelPlayer::Greedy;
-    let ai_player = ParallelPlayer::Model(sender, Arc::clone(&cache));
+    let parallel_player_2 = match player_2 {
+        Player::Model(_) => {
+            ParallelPlayer::Model(sender_2, Arc::clone(&cache_2))
+        }
+        Player::Greedy => {
+            drop(sender_2);
+            ParallelPlayer::Greedy
+        },
+        Player::Random => {
+            drop(sender_2);
+            ParallelPlayer::Random
+        },
+        _ => panic!("Unable to compute winrate of this player!")
+    };
+    
     let handle = thread::spawn(move || {
         let results = (0..EVALUATION_GAMES).into_par_iter().map(|i| {
             let result = if i % 2 == 0 {
-                play_parallel_game(&ai_player, &greedy_player, 0)
+                play_parallel_game(&parallel_player_1, &parallel_player_2, 6)
             } else {
-                -play_parallel_game(&greedy_player, &ai_player, 0)
+                -play_parallel_game(&parallel_player_2, &parallel_player_1, 6)
             };
             result
         }).collect::<Vec<_>>();
@@ -356,15 +311,26 @@ pub fn evaluate_model_parallel<B: Backend>(model: AlphaZero<B>) {
         results
     });
 
-    let mut requests_batch = vec![];
-    while let Ok(request) = receiver.recv() {
-        println!("Coucou ici");
-        requests_batch.push(request);
-        if receiver.is_empty() {
-            process_parallel_batch(&mut requests_batch, &model, &cache);
+    let mut requests_batch_1 = vec![];
+    let mut requests_batch_2 = vec![];
+    while !handle.is_finished() {
+        crossbeam_channel::select! {
+            recv(receiver_1) -> msg => if let Ok(request) = msg {
+                requests_batch_1.push(request);
+                if receiver_1.is_empty() {
+                    let Player::Model(model_1) = player_1 else { unreachable!("No request if no model!") };
+                    process_parallel_batch(&mut requests_batch_1, model_1, &cache_1);
+                }
+            },
+            recv(receiver_2) -> msg => if let Ok(request) = msg {
+                requests_batch_2.push(request);
+                if receiver_2.is_empty() {
+                    let Player::Model(model_2) = player_2 else { unreachable!("No request if no model!") };
+                    process_parallel_batch(&mut requests_batch_2, model_2, &cache_2);
+                }
+            }
         }
     }
-    println!("Coucou là");
 
     let results = handle.join().expect("Evaluation failed!");
     let mut model_wins = 0.0;
@@ -378,13 +344,14 @@ pub fn evaluate_model_parallel<B: Backend>(model: AlphaZero<B>) {
         }
     }
 
-    let greedy_bot_wins = EVALUATION_GAMES as f32 - model_wins - draws;
+    let win_rate = (model_wins + draws / 2.0) / EVALUATION_GAMES as f32;
+    let opponent_bot_wins = EVALUATION_GAMES as f32 - model_wins - draws;
     let model_win_rate = model_wins / EVALUATION_GAMES as f32;
     let draw_rate = draws / EVALUATION_GAMES as f32;
-    let loss_rate = greedy_bot_wins / EVALUATION_GAMES as f32;
+    let loss_rate = opponent_bot_wins / EVALUATION_GAMES as f32;
 
-    println!("Evaluation Complete. Results over {} games:", EVALUATION_GAMES);
+    println!("Evaluation complete. New model win rate: {:.2}%", win_rate * 100.0);
     println!("  - Model Wins:       {} ({:.2}%)", model_wins, model_win_rate * 100.0);
-    println!("  - Greedy Wins:      {} ({:.2}%)", greedy_bot_wins, loss_rate * 100.0);
+    println!("  - Opponent Wins:      {} ({:.2}%)", opponent_bot_wins, loss_rate * 100.0);
     println!("  - Draws:            {} ({:.2}%)", draws, draw_rate * 100.0);
 }

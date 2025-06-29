@@ -3,9 +3,11 @@ use std::io;
 use burn::prelude::*;
 use burn::tensor::cast::ToElement;
 use crossbeam_channel::Sender;
+use rand::{prelude::*, rng};
+use rand_distr::Dirichlet;
 use crate::connect4::Connect4;
 use crate::agent::AlphaZero;
-use crate::parameters::{C_PUCT, NUM_SIMULATIONS, TEMPERATURE};
+use crate::parameters::{C_PUCT, DIRICHLET_ALPHA, DIRICHLET_EPSILON, NUM_SIMULATIONS, TEMPERATURE};
 use crate::training::{InferenceRequest, InferenceResult, PriorsCache};
 use crate::viewer;
 
@@ -20,7 +22,7 @@ pub struct MCTree {
 }
 
 impl MCTree {
-    pub fn init<B: Backend>(model: &AlphaZero<B>, game: Connect4) -> Self {
+    pub fn init<B: Backend>(model: &AlphaZero<B>, game: Connect4, apply_noise: bool) -> Self {
         let legal_moves = game.get_legal_moves();
         let (policy_tensor, _value_tensor) = model.forward(game.to_tensor());
         let policy = policy_tensor.into_data()
@@ -28,6 +30,12 @@ impl MCTree {
             .unwrap()
             .try_into()
             .unwrap();
+
+        let policy = if apply_noise {
+            apply_dirichlet_noise(policy)
+        } else {
+            policy
+        };
 
         Self {
             nodes: [const { None }; 7],
@@ -40,10 +48,10 @@ impl MCTree {
         }
     }
 
-    pub fn init_parallel(sender: &Sender<InferenceRequest>, cache: &PriorsCache, game: &Connect4) -> Self {
+    pub fn init_parallel(sender: &Sender<InferenceRequest>, cache: &PriorsCache, game: &Connect4, apply_noise: bool) -> Self {
         let cache_reader = cache.read().expect("Impossible to acquire read lock!");
         if let Some(entry) = cache_reader.get(&game.get_state()) {
-            Self::new(entry.policy, game)
+            Self::new(entry.policy, game, apply_noise)
         }
         else {
             // TRES IMPORTANT POUR PERMETTRE L'ECRITURE ET LE RENVOI DES REPONSES
@@ -56,12 +64,17 @@ impl MCTree {
             }).expect("Failed to send request!");
 
             let InferenceResult { policy, .. } = response_receiver.recv().expect("No result provided!");
-            Self::new(policy, game)
+            Self::new(policy, game, apply_noise)
         }
     }
 
-    pub fn new(policy: [f32; 7], state: &Connect4) -> Self {
+    pub fn new(policy: [f32; 7], state: &Connect4, apply_noise: bool) -> Self {
         let legal_moves = state.get_legal_moves();
+        let policy = if apply_noise {
+            apply_dirichlet_noise(policy)
+        } else {
+            policy
+        };
         Self {
             nodes: [const { None }; 7],
             moves: legal_moves,
@@ -126,7 +139,7 @@ impl MCTree {
                     .unwrap();
 
                 let value = value_tensor.into_scalar().to_f32();
-                self.nodes[max_index] = Some(Box::new(Self::new(policy, &leaf_state)));
+                self.nodes[max_index] = Some(Box::new(Self::new(policy, &leaf_state, false)));
 
                 value
             }
@@ -136,16 +149,22 @@ impl MCTree {
         }
     }
 
-    pub fn traverse_new(mut self, action: usize) -> Self {
+    pub fn traverse_new(mut self, action: usize, apply_noise: bool) -> Self {
         let new_tree_data = self.nodes[action].take()
             .expect("Attempted to traverse to a non-existent child node.");
+
+        let policy = if apply_noise {
+            apply_dirichlet_noise(new_tree_data.policy)
+        } else {
+            new_tree_data.policy
+        };
 
         Self {
             nodes: [const { None }; 7],
             moves: new_tree_data.moves,
             state: new_tree_data.state,
 
-            policy: new_tree_data.policy,
+            policy,
             visits: [0.0; 7],
             scores: [0.0; 7]
         }
@@ -216,7 +235,7 @@ impl MCTree {
             Ok("Game in progress") => {
                 let cache_reader = cache.read().expect("Impossible to acquire read lock!");
                 if let Some(entry) = cache_reader.get(&leaf_state.get_state()) {
-                    self.nodes[max_index] = Some(Box::new(Self::new(entry.policy, &leaf_state)));
+                    self.nodes[max_index] = Some(Box::new(Self::new(entry.policy, &leaf_state, false)));
                     entry.value
                 }
                 else {
@@ -230,7 +249,7 @@ impl MCTree {
                     }).expect("Failed to send request!");
 
                     let InferenceResult { policy, value } = response_receiver.recv().expect("No result provided!");
-                    self.nodes[max_index] = Some(Box::new(Self::new(policy, &leaf_state)));
+                    self.nodes[max_index] = Some(Box::new(Self::new(policy, &leaf_state, false)));
                     value
                 }
             }
@@ -239,4 +258,17 @@ impl MCTree {
             Err(_) => unreachable!("Illegal move picked: {max_index}")
         }
     }
+}
+
+fn apply_dirichlet_noise(policy: [f32; 7]) -> [f32; 7] {
+    let mut rng = rng();
+    let dirichlet = Dirichlet::new([DIRICHLET_ALPHA; 7]).expect("Failed to create Dirichlet distribution!");
+    let noise = dirichlet.sample(&mut rng);
+
+    let mut noisy_policy = [0.0; 7];
+    for i in 0..7 {
+        noisy_policy[i] = (1.0 - DIRICHLET_EPSILON) * policy[i] + DIRICHLET_EPSILON * noise[i];
+    }
+
+    noisy_policy
 }
