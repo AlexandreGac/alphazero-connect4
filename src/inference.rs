@@ -5,7 +5,7 @@ use crate::{agent::AlphaZero, connect4::Connect4, tree::MCTree, validation::{pla
 pub fn play_against_model<B: Backend>(model_path: &String) {
     let opponent = match model_path.as_str() {
         "Human" => Player::Human,
-        "Greedy" => Player::Greedy,
+        "MiniMax" => Player::MiniMax(1),
         "Random" => Player::Random,
         _ => {
             let record = NamedMpkFileRecorder::<FullPrecisionSettings>::new()

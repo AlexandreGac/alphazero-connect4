@@ -1,17 +1,18 @@
-use std::{collections::{HashMap, VecDeque}, sync::{Arc, RwLock}, thread, time::Instant, vec};
+use std::{collections::HashMap, sync::{Arc, RwLock}, thread, time::Instant, vec};
 
-use burn::{module::{AutodiffModule, Module}, optim::{decay::WeightDecayConfig, AdamConfig, GradientsParams, Optimizer}, prelude::Backend, record::{FullPrecisionSettings, NamedMpkFileRecorder}, tensor::{backend::AutodiffBackend, cast::ToElement, Tensor}};
+use burn::{module::{AutodiffModule, Module}, optim::{AdamWConfig, GradientsParams, Optimizer}, prelude::Backend, record::{FullPrecisionSettings, NamedMpkFileRecorder}, tensor::{backend::AutodiffBackend, cast::ToElement, Tensor}};
 use crossbeam_channel::Sender;
 use rand::prelude::*;
 use rayon::prelude::*;
 use rand::distr::weighted::WeightedIndex;
 
-use crate::{agent::AlphaZero, connect4::Connect4, load_model, logger::{MetricUpdate, TuiLogger}, parameters::{BATCH_SIZE, LEARNING_RATE, NUM_EPISODES, NUM_ITERATIONS, REPLAY_BUFFER_SIZE, SEED, WEIGHT_DECAY}, tree::MCTree, validation::{evaluate_model_parallel, validate_model_parallel, Player}};
+use crate::{agent::AlphaZero, connect4::Connect4, logger::{MetricUpdate, TuiLogger}, memory::ReplayBuffer, parameters::{BATCH_SIZE, LEARNING_RATE, MIN_REPLAY_SIZE, NUM_EPISODES, NUM_ITERATIONS, NUM_TRAIN_STEPS, SEED, SKIP_VALIDATION, TEMPERATURE_ANNEALING, WEIGHT_DECAY, WIN_RATE_THRESHOLD}, ratings::compute_elo_rankings, tree::MCTree, validation::{evaluate_parallel, sample_search_tree, Player}};
 
-struct EpisodeStep {
-    state: Connect4,
-    improved_policy: [f32; 7],
-    final_value: f32
+pub struct EpisodeStep {
+    pub state: Connect4,
+    pub improved_policy: [f32; 7],
+    pub final_value: f32,
+    pub search_depth: usize
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -38,58 +39,72 @@ pub fn train<B: AutodiffBackend>() {
     let logger = TuiLogger::new();
 
     let mut model = AlphaZero::<B>::new();
-    let evaluator = load_model::<B>("artifacts/models/best_model.mpk");
+    //let evaluator = load_model::<B>("artifacts/models/best_model_1_elo_650.mpk");
     let recorder = NamedMpkFileRecorder::<FullPrecisionSettings>::new();
-    let mut optimizer = AdamConfig::new()
-        .with_weight_decay(Some(WeightDecayConfig::new(WEIGHT_DECAY)))
+    let mut optimizer = AdamWConfig::new()
+        .with_weight_decay(WEIGHT_DECAY)
         .init();
 
     logger.log(MetricUpdate::GeneralLog(format!("Device: {:?}", B::Device::default())));
 
-    let mut episode_steps = VecDeque::with_capacity(REPLAY_BUFFER_SIZE);
+    let mut replay_buffer = ReplayBuffer::new();
     
     for iteration in 0..NUM_ITERATIONS {
         logger.log(MetricUpdate::IterationStart { iteration });
 
         let start = Instant::now();
-        let results = run_parallel_episodes(&model.valid());
-        for step in results {
-            if episode_steps.len() == REPLAY_BUFFER_SIZE {
-                episode_steps.pop_front();
-                episode_steps.push_back(step);
+        let mut new_unique_states = 0;
+        let mut avg_search_depth = 0.0;
+        loop {
+            let new_steps = run_parallel_episodes(&model.valid());
+            let len_new_steps = new_steps.len() as f32;
+            for step in new_steps {
+                avg_search_depth += step.search_depth as f32;
+                
+                let symmetric_step = generate_symmetry(&step);
+                new_unique_states += replay_buffer.add(symmetric_step);
+                new_unique_states += replay_buffer.add(step);
             }
-            else {
-                episode_steps.push_back(step);
+            avg_search_depth /= len_new_steps;
+
+            if replay_buffer.len() < MIN_REPLAY_SIZE {
+                logger.log(MetricUpdate::GeneralLog(format!(
+                    "Filling replay buffer: {}/{} unique samples.",
+                    replay_buffer.len(),
+                    MIN_REPLAY_SIZE
+                )));
+                continue;
             }
+
+            break
         }
+
         logger.log(MetricUpdate::SelfPlayFinished {
             duration: start.elapsed(),
-            replay_buffer_size: episode_steps.len(),
-            avg_game_len: 0.0,
+            replay_buffer_size: replay_buffer.len(),
+            new_unique: new_unique_states,
+            avg_search_depth
         });
-
-        let training_steps = episode_steps.make_contiguous();
-        training_steps.shuffle(&mut rng);
 
         let start = Instant::now();
         let mut new_model = model.clone();
 
-        let num_batches = (training_steps.len() as f32 / BATCH_SIZE as f32).ceil() as u32;
         let mut total_policy_loss = 0.0;
         let mut total_value_loss = 0.0;
 
-        for (_batch_number, batch) in training_steps.chunks(BATCH_SIZE).enumerate() {
+        for _batch_number in 0..NUM_TRAIN_STEPS {
+            let batch = replay_buffer.sample(BATCH_SIZE, &mut rng);
             let states = batch.iter().map(|e|
                 e.state.to_tensor::<B>()
             ).collect::<Vec<_>>();
 
             let target_policies = batch.iter()
-                .map(|e| Tensor::<B, 1>::from_floats(e.improved_policy, &B::Device::default()))
+                .map(|e| Tensor::<B, 1>::from_floats(e.policy, &B::Device::default()))
                 .map(|tensor| tensor.unsqueeze::<2>())
                 .collect::<Vec<_>>();
 
             let target_values = batch.iter()
-                .map(|e| e.final_value)
+                .map(|e| e.value)
                 .collect::<Vec<_>>();
 
             let state_tensor = Tensor::cat(states, 0);
@@ -106,7 +121,10 @@ pub fn train<B: AutodiffBackend>() {
             );
 
             let grads = GradientsParams::from_grads(gradients, &new_model);
-            new_model = optimizer.step(LEARNING_RATE, new_model, grads);
+            new_model = optimizer.step(
+                if iteration < 15 { LEARNING_RATE } else { LEARNING_RATE / 10.0 },
+                new_model, grads
+            );
 
             total_policy_loss += policy_loss;
             total_value_loss += value_loss;
@@ -114,27 +132,60 @@ pub fn train<B: AutodiffBackend>() {
 
         logger.log(MetricUpdate::TrainingFinished {
             duration: start.elapsed(),
-            avg_policy_loss: total_policy_loss / num_batches as f32,
-            avg_value_loss: total_value_loss / num_batches as f32,
+            avg_policy_loss: total_policy_loss / NUM_TRAIN_STEPS as f32,
+            avg_value_loss: total_value_loss / NUM_TRAIN_STEPS as f32,
         });
 
         let start = Instant::now();
-        let is_better = validate_model_parallel(model.valid(), new_model.valid());
+        let is_better = SKIP_VALIDATION || {
+            let eval = evaluate_parallel(&Player::Model(new_model.valid()), &Player::Model(model.valid()));
 
-        logger.log(MetricUpdate::ValidationFinished {
-            duration: start.elapsed(),
-            win_rate: 0.0,
-            elo_diff: 0.0,
-        });
+            logger.log(MetricUpdate::ValidationFinished {
+                duration: start.elapsed(),
+                win_rate: eval.winrate,
+            });
+
+            logger.log(MetricUpdate::GeneralLog(format!(
+                "Model performance: winrate {:.1}% (W: {:.1}%, D: {:.1}%, L: {:.1}%)",
+                eval.winrate * 100.0,
+                eval.p1_winrate * 100.0,
+                eval.drawrate * 100.0,
+                eval.p2_winrate * 100.0
+            )));
+
+            eval.winrate >= WIN_RATE_THRESHOLD
+        };
 
         if is_better {
             model = new_model;
-            let file_path = format!("artifacts/models/model_iteration_{}.mpk", iteration);
-            model.clone().save_file(file_path, &recorder).expect("Unable to save model!");
 
             let start = Instant::now();
-            evaluate_model_parallel(&Player::Model(model.valid()), &Player::Model(evaluator.valid()));
-            logger.log(MetricUpdate::GeneralLog(format!("Parallel evaluation finished in {:?}\n", start.elapsed())));
+            let players = [
+                Player::MiniMax(4),
+                Player::Model(model.valid())
+            ];
+            let model_index = players.len() - 1;
+            let (elo_ranks, winrate_matrix) = compute_elo_rankings(players, 500.0, false);
+            logger.log(MetricUpdate::EvaluationFinished { 
+                duration: start.elapsed(),
+                elos: elo_ranks,
+                winrate_matrix
+            });
+
+            let opponent = Player::MiniMax(4);
+            if iteration % 2 == 0 {
+                if let Some(sampled_tree) = sample_search_tree(&Player::Model(model.valid()), &opponent, 6) {
+                    logger.log(MetricUpdate::MctsTree(sampled_tree));
+                }
+            }
+            else {
+                if let Some(sampled_tree) = sample_search_tree(&opponent, &Player::Model(model.valid()), 6) {
+                    logger.log(MetricUpdate::MctsTree(sampled_tree));
+                }
+            }
+
+            let file_path = format!("artifacts/models/iteration_{}_elo_{:.0}.mpk", iteration, elo_ranks[model_index]);
+            model.clone().save_file(file_path.clone(), &recorder).expect("Unable to save model!");
         }
     }
 
@@ -164,16 +215,18 @@ fn run_episode(mut search_tree: MCTree, sender: &Sender<InferenceRequest>, cache
 
     let result = loop {
         let improved_policy = search_tree.parallel_monte_carlo_tree_search(sender, cache);
+        let search_depth = search_tree.max_subtree_depth();
         let turn = game.get_turn();
 
         history.push(EpisodeStep {
             state: game.clone(),
             improved_policy,
-            final_value: turn
+            final_value: turn,
+            search_depth
         });
 
         // Encourages exploration on first moves and exploitation on final moves
-        let action_index = if game.get_total_moves() >= 12 {
+        let action_index = if game.get_total_moves() >= TEMPERATURE_ANNEALING {
             improved_policy
                 .iter()
                 .enumerate()
@@ -274,5 +327,17 @@ pub fn process_parallel_batch<B: Backend>(requests_batch: &mut Vec<InferenceRequ
             value: values[i],
         };
         response_sender.send(response).expect("An error occured!");
+    }
+}
+
+pub fn generate_symmetry(step: &EpisodeStep) -> EpisodeStep {
+    let mut new_improved_policy = step.improved_policy.clone();
+    new_improved_policy.reverse();
+
+    EpisodeStep {
+        state: step.state.symmetrize(),
+        improved_policy: new_improved_policy,
+        final_value: step.final_value,
+        search_depth: step.search_depth,
     }
 }

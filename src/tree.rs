@@ -11,6 +11,7 @@ use crate::parameters::{C_PUCT, DIRICHLET_ALPHA, DIRICHLET_EPSILON, NUM_SIMULATI
 use crate::training::{InferenceRequest, InferenceResult, PriorsCache};
 use crate::viewer;
 
+#[derive(Debug, Clone)]
 pub struct MCTree {
     pub nodes: [Option<Box<MCTree>>; 7],
     pub moves: Vec<usize>,
@@ -184,7 +185,7 @@ impl MCTree {
     }
 
     pub fn visualize(&self) -> io::Result<()> {
-        viewer::run_viewer(self)
+        viewer::run_viewer(self.clone())
     }
 
 

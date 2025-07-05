@@ -12,36 +12,44 @@ use ratatui::{
 };
 use std::io::{self, Stdout};
 
-// A struct to hold the state of our interactive viewer
-struct TreeViewerState<'a> {
-    path: Vec<&'a MCTree>,
+#[derive(Debug, Clone)]
+pub struct TreeViewerState {
+    tree: MCTree,
+    path_indices: Vec<usize>,
     selected_action_index: usize,
 }
 
-impl<'a> TreeViewerState<'a> {
-    fn new(root_node: &'a MCTree) -> Self {
+impl TreeViewerState {
+    pub fn new(search_tree: MCTree) -> Self {
         Self {
-            path: vec![root_node],
+            tree: search_tree,
+            path_indices: vec![],
             selected_action_index: 0,
         }
     }
 
-    fn current_node(&self) -> &'a MCTree {
-        self.path.last().expect("Path should never be empty")
+    fn current_node(&self) -> &MCTree {
+        let mut current = &self.tree;
+        for &index in &self.path_indices {
+            current = current.nodes[index]
+                .as_ref()
+                .expect("Path contained an index to a non-existent node");
+        }
+        current
     }
 
-    fn next_action(&mut self) {
+    pub fn next_action(&mut self) {
         self.selected_action_index = (self.selected_action_index + 1) % 7;
     }
 
-    fn previous_action(&mut self) {
-        self.selected_action_index = (self.selected_action_index + 6) % 7; // Wraps from 0 to 6
+    pub fn previous_action(&mut self) {
+        self.selected_action_index = (self.selected_action_index + 6) % 7;
     }
 
-    fn descend(&mut self) -> bool {
+    pub fn descend(&mut self) -> bool {
         let current_node = self.current_node();
-        if let Some(child_node) = current_node.nodes[self.selected_action_index].as_ref() {
-            self.path.push(child_node);
+        if current_node.nodes[self.selected_action_index].is_some() {
+            self.path_indices.push(self.selected_action_index);
             self.selected_action_index = 0;
             true
         } else {
@@ -49,17 +57,9 @@ impl<'a> TreeViewerState<'a> {
         }
     }
 
-    fn ascend(&mut self) -> bool {
-        if self.path.len() > 1 {
-            let child_node_popped = self.path.pop().unwrap();
-            let parent_node = self.current_node();
-            if let Some(index) = parent_node.nodes.iter().position(|node_opt| {
-                node_opt.as_ref().map_or(false, |node| {
-                    std::ptr::eq(node.as_ref(), child_node_popped)
-                })
-            }) {
-                self.selected_action_index = index;
-            }
+    pub fn ascend(&mut self) -> bool {
+        if let Some(last_action_index) = self.path_indices.pop() {
+            self.selected_action_index = last_action_index;
             true
         } else {
             false
@@ -67,14 +67,14 @@ impl<'a> TreeViewerState<'a> {
     }
 }
 
-pub fn run_viewer(root_node: &MCTree) -> io::Result<()> {
+pub fn run_viewer(tree: MCTree) -> io::Result<()> {
     let mut stdout = io::stdout();
     enable_raw_mode()?;
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let mut state = TreeViewerState::new(root_node);
+    let mut state = TreeViewerState::new(tree);
     let res = run_app(&mut terminal, &mut state);
 
     disable_raw_mode()?;
@@ -93,7 +93,7 @@ fn run_app(
     state: &mut TreeViewerState,
 ) -> io::Result<()> {
     loop {
-        terminal.draw(|f| ui(f, state))?;
+        terminal.draw(|f| mcts_ui(f, state))?;
 
         if let Event::Key(key) = event::read()? {
             if key.kind == event::KeyEventKind::Press {
@@ -117,7 +117,7 @@ fn run_app(
     Ok(())
 }
 
-fn ui(frame: &mut Frame, state: &mut TreeViewerState) {
+pub fn mcts_ui(frame: &mut Frame, state: &mut TreeViewerState) {
     let main_chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -166,9 +166,18 @@ fn draw_footer(frame: &mut Frame, area: Rect) {
 
 fn draw_tree_view(frame: &mut Frame, area: Rect, state: &TreeViewerState) {
     let mut items = Vec::new();
-    let current_depth = state.path.len() - 1;
+    
+    let mut path_nodes: Vec<&MCTree> = Vec::with_capacity(state.path_indices.len() + 1);
+    let mut current_node_for_path = &state.tree;
+    path_nodes.push(current_node_for_path);
+    for &index in &state.path_indices {
+        current_node_for_path = current_node_for_path.nodes[index].as_ref().unwrap();
+        path_nodes.push(current_node_for_path);
+    }
+    
+    let current_depth = path_nodes.len() - 1;
 
-    for (depth, node) in state.path.iter().enumerate() {
+    for (depth, node) in path_nodes.iter().enumerate() {
         let is_last_node_in_path = depth == current_depth;
         let indent = "  ".repeat(depth);
 
@@ -211,7 +220,7 @@ fn draw_board_view(frame: &mut Frame, area: Rect, game_state: Connect4) {
 
 fn draw_general_stats(frame: &mut Frame, area: Rect, state: &TreeViewerState) {
     let node = state.current_node();
-    let depth = state.path.len() - 1;
+    let depth = state.path_indices.len();
     let total_visits = node.visits.iter().sum::<f32>();
 
     let player_str = format!("{}", if node.state.get_turn() > 0.0 { "P1 (X)" } else { "P2 (O)" });

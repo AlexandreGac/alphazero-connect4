@@ -1,7 +1,8 @@
 use std::{fmt, vec};
 use burn::prelude::*;
+use rand::prelude::*;
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Connect4 {
     board: [[i32; 6]; 7],
     total_moves: usize,
@@ -132,6 +133,112 @@ impl Connect4 {
 
     pub fn display(&self) {
         println!("{}", self.to_string());
+    }
+
+    pub fn find_best_move(&self, depth: u32) -> Option<usize> {
+        let legal_moves = self.get_legal_moves();
+        if legal_moves.is_empty() {
+            return None;
+        }
+
+        let current_player_turn = self.get_turn();
+        for &mov in &legal_moves {
+            let mut temp_game = self.clone();
+            if let Ok(status) = temp_game.play(mov) {
+                let is_win_for_p1 = current_player_turn == 1.0 && status == "P1 Win";
+                let is_win_for_p2 = current_player_turn == -1.0 && status == "P2 Win";
+
+                if is_win_for_p1 || is_win_for_p2 {
+                    return Some(mov);
+                }
+            }
+        }
+
+        let mut rng = rand::rng();
+        if depth == 0 {
+            let choice = *legal_moves.choose(&mut rng).unwrap();
+            return Some(choice)
+        }
+        
+        let mut winning_moves = Vec::new();
+        let mut safe_moves = Vec::new();
+        let mut losing_moves = Vec::new();
+
+        for &mov in &legal_moves {
+            let mut next_game = self.clone();
+            next_game.play(mov).ok()?;
+
+            let score = -self.negamax(&next_game, depth - 1);
+
+            match score {
+                1 => winning_moves.push(mov),
+                0 => safe_moves.push(mov),
+                -1 => losing_moves.push(mov),
+                _ => unreachable!(),
+            }
+        }
+
+        if !winning_moves.is_empty() {
+            let choice = *winning_moves.choose(&mut rng).unwrap();
+            Some(choice)
+        } else if !safe_moves.is_empty() {
+            let choice = *safe_moves.choose(&mut rng).unwrap();
+            Some(choice)
+        } else if !losing_moves.is_empty() {
+            let choice = *losing_moves.choose(&mut rng).unwrap();
+            Some(choice)
+        } else {
+            None
+        }
+    }
+
+    fn negamax(&self, game: &Connect4, depth: u32) -> i8 {
+        if game.get_total_moves() == 42 {
+            return 0;
+        }
+
+        let legal_moves = game.get_legal_moves();
+        for &mov in &legal_moves {
+            let mut temp_game = game.clone();
+            if let Ok(status) = temp_game.play(mov) {
+                if status.contains("Win") {
+                    return 1;
+                }
+            }
+        }
+        
+        if depth == 0 {
+            return 0;
+        }
+        
+        let mut max_score = -1; 
+        for &mov in &legal_moves {
+            let mut next_game = game.clone();
+            next_game.play(mov).unwrap();
+
+            let score = -self.negamax(&next_game, depth - 1);
+
+            if score > max_score {
+                max_score = score;
+            }
+            
+            if max_score == 1 {
+                return 1;
+            }
+        }
+
+        max_score
+    }
+
+    pub fn symmetrize(&self) -> Self {
+        let mut new_board = self.board.clone();
+        new_board.reverse();
+        
+        Self {
+            board: new_board,
+            total_moves: self.total_moves,
+            turn: self.turn
+        }
     }
 }
 
