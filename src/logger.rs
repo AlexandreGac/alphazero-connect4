@@ -41,6 +41,7 @@ pub enum MetricUpdate {
         replay_buffer_size: usize,
         new_unique: usize,
         avg_search_depth: f32,
+        avg_batch_size: f32
     },
     TrainingFinished {
         duration: Duration,
@@ -54,6 +55,7 @@ pub enum MetricUpdate {
     EvaluationFinished {
         duration: Duration,
         elos: [f32; 2],
+        avg_batch_size: f32,
         winrate_matrix: [[f32; 2]; 2]
     },
     GeneralLog(String),
@@ -84,6 +86,9 @@ struct TuiState {
     latest_win_rate: f32,
     latest_elo: f32,
 
+    latest_eval_avg_batch_size: f32,
+    latest_sp_avg_batch_size: f32,
+
     view_mode: ViewMode,
     tree_viewer_state: Option<TreeViewerState>
 }
@@ -109,6 +114,9 @@ impl TuiState {
             avg_search_depth: 0.0,
             latest_win_rate: 0.0,
             latest_elo: 0.0,
+
+            latest_eval_avg_batch_size: 0.0,
+            latest_sp_avg_batch_size: 0.0,
 
             view_mode: ViewMode::Stats,
             tree_viewer_state: None
@@ -147,13 +155,15 @@ impl TuiState {
                 duration,
                 replay_buffer_size,
                 new_unique,
-                avg_search_depth
+                avg_search_depth,
+                avg_batch_size
             } => {
                 set_phase("Training".to_string());
                 self.last_self_play_duration = Some(duration);
                 self.replay_buffer_size = replay_buffer_size;
                 self.new_unique = new_unique;
                 self.avg_search_depth = avg_search_depth;
+                self.latest_sp_avg_batch_size = avg_batch_size;
             }
             MetricUpdate::TrainingFinished {
                 duration,
@@ -175,11 +185,12 @@ impl TuiState {
                 self.last_val_duration = Some(duration);
                 self.latest_win_rate = win_rate;
             }
-            MetricUpdate::EvaluationFinished { duration, elos, winrate_matrix } => {
+            MetricUpdate::EvaluationFinished { duration, elos, avg_batch_size, winrate_matrix } => {
                 set_phase("Pending Next Iteration".to_string());
                 let model_index = elos.len() - 1;
                 self.last_eval_duration = Some(duration);
                 self.latest_elo = elos[model_index];
+                self.latest_eval_avg_batch_size = avg_batch_size;
                 Self::add_point(&mut self.elo_history, self.current_iteration as f64, elos[model_index] as f64);
                 self.add_log(
                     format!("Winrate against evaluator ({:.0} ELO): {:.1}%. New ELO: {:.0}",
@@ -395,7 +406,11 @@ fn render_stats_table(frame: &mut Frame, area: Rect, state: &TuiState) {
                 spinner_char, elapsed_since_phase_start
             )
         } else {
-            last_duration.map_or("N/A".to_string(), |d| format!("{:.2?}", d))
+            match phase_name {
+                "Evaluation" => last_duration.map_or("N/A".to_string(), |d| format!("{:.1?} (avg BS: {:.1})", d, state.latest_eval_avg_batch_size)),
+                "Self-Play" => last_duration.map_or("N/A".to_string(), |d| format!("{:.1?} (avg BS: {:.1})", d, state.latest_sp_avg_batch_size)),
+                _ => last_duration.map_or("N/A".to_string(), |d| format!("{:.1?}", d)),
+            }
         }
     };
 

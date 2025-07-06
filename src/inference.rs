@@ -24,7 +24,7 @@ pub fn play_against_model<B: Backend>(model_path: &String) {
             println!("Viewer closed.");
             println!("Improved policy: {improved_policy:?}");
 
-            Player::Model(model)
+            Player::MctsModel(model)
         }
     };
     

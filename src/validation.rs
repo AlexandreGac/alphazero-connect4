@@ -1,6 +1,6 @@
 use std::{collections::HashMap, io, sync::{Arc, RwLock}, thread};
 
-use crate::{agent::AlphaZero, connect4::Connect4, parameters::EVALUATION_GAMES, training::{process_parallel_batch, InferenceRequest, PriorsCache}, tree::MCTree};
+use crate::{agent::AlphaZero, connect4::Connect4, parameters::EVALUATION_GAMES, training::{process_parallel_batch, InferenceRequest, InferenceResult, PriorsCache}, tree::MCTree};
 use burn::prelude::*;
 use crossbeam_channel::Sender;
 use rand::prelude::*;
@@ -8,14 +8,17 @@ use rand::{distr::weighted::WeightedIndex, seq::IndexedRandom};
 use rayon::prelude::*;
 
 pub struct EvaluationResult {
+    pub num_inferences: f32,
+    pub avg_batch_size: f32,
     pub winrate: f32,
     pub p1_winrate: f32,
     pub p2_winrate: f32,
-    pub drawrate: f32,
+    pub drawrate: f32
 }
 
 pub enum Player<B: Backend> {
-    Model(AlphaZero<B>),
+    MctsModel(AlphaZero<B>),
+    BaseModel(AlphaZero<B>),
     MiniMax(u32),
     Random,
     Human,
@@ -31,7 +34,7 @@ pub fn play_one_game<B: Backend>(player1: &Player<B>, player2: &Player<B>, num_s
         let current_player = players[current_player_idx];
 
         let action_index = match current_player {
-            Player::Model(model) => {
+            Player::MctsModel(model) => {
                 let mut search_tree = MCTree::init(model, game.clone(), false);
                 let improved_policy = search_tree.monte_carlo_tree_search(model);
 
@@ -45,6 +48,33 @@ pub fn play_one_game<B: Backend>(player1: &Player<B>, player2: &Player<B>, num_s
                 }
                 else {
                     let distribution = WeightedIndex::new(&improved_policy).unwrap();
+                    distribution.sample(&mut rng)
+                }
+            }
+            Player::BaseModel(model) => {
+                let legal_moves = game.get_legal_moves();
+                let (policy_tensor, _value_tensor) = model.forward(game.to_tensor());
+                let mut policy: [f32; 7] = policy_tensor.into_data()
+                    .into_vec()
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+
+                for i in 0..7 {
+                    if !legal_moves.contains(&i) {
+                        policy[i] = 0.0;
+                    }
+                }
+
+                if game.get_total_moves() >= num_stochastic_moves {
+                    policy
+                        .iter()
+                        .enumerate()
+                        .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
+                        .map(|(index, _)| index)
+                        .unwrap()
+                } else {
+                    let distribution = WeightedIndex::new(&policy).unwrap();
                     distribution.sample(&mut rng)
                 }
             }
@@ -93,9 +123,10 @@ pub fn play_one_game<B: Backend>(player1: &Player<B>, player2: &Player<B>, num_s
             Ok("P2 Win") => return -1.0,
             Err(_) => {
                 let player_name = match current_player {
-                    Player::Model(_) => "MCTS AI",
-                    Player::Human => "Human player",
                     Player::MiniMax(_) => "MiniMax Bot",
+                    Player::MctsModel(_) => "MCTS AI",
+                    Player::BaseModel(_) => "Base AI",
+                    Player::Human => "Human player",
                     Player::Random => "Random Bot",
                 };
                 panic!("{} played an illegal move!", player_name);
@@ -106,7 +137,8 @@ pub fn play_one_game<B: Backend>(player1: &Player<B>, player2: &Player<B>, num_s
 }
 
 pub enum ParallelPlayer {
-    Model(Sender<InferenceRequest>, PriorsCache),
+    MctsModel(Sender<InferenceRequest>, PriorsCache),
+    BaseModel(Sender<InferenceRequest>, PriorsCache),
     MiniMax(u32),
     Random
 }
@@ -121,7 +153,7 @@ pub fn play_parallel_game(player1: &ParallelPlayer, player2: &ParallelPlayer, nu
         let current_player = players[current_player_idx];
 
         let action_index = match current_player {
-            ParallelPlayer::Model(sender, cache) => {
+            ParallelPlayer::MctsModel(sender, cache) => {
                 let mut search_tree = MCTree::init_parallel(sender, cache, &game, false);
                 let improved_policy = search_tree.parallel_monte_carlo_tree_search(sender, cache);
 
@@ -135,6 +167,44 @@ pub fn play_parallel_game(player1: &ParallelPlayer, player2: &ParallelPlayer, nu
                 }
                 else {
                     let distribution = WeightedIndex::new(&improved_policy).unwrap();
+                    distribution.sample(&mut rng)
+                }
+            }
+            ParallelPlayer::BaseModel(sender, cache) => {
+                let cache_reader = cache.read().expect("Impossible to acquire read lock!");
+                let mut policy = if let Some(entry) = cache_reader.get(&game.get_state()) {
+                    entry.policy
+                }
+                else {
+                    // TRES IMPORTANT POUR PERMETTRE L'ECRITURE ET LE RENVOI DES REPONSES
+                    drop(cache_reader);
+
+                    let (response_sender, response_receiver) = crossbeam_channel::bounded(1);
+                    sender.send(InferenceRequest {
+                        state: game.clone(),
+                        response_sender: response_sender,
+                    }).expect("Failed to send request!");
+
+                    let InferenceResult { policy, .. } = response_receiver.recv().expect("No result provided!");
+                    policy
+                };
+
+                let legal_moves = game.get_legal_moves();
+                for i in 0..7 {
+                    if !legal_moves.contains(&i) {
+                        policy[i] = 0.0;
+                    }
+                }
+
+                if game.get_total_moves() >= num_stochastic_moves {
+                    policy
+                        .iter()
+                        .enumerate()
+                        .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
+                        .map(|(index, _)| index)
+                        .unwrap()
+                } else {
+                    let distribution = WeightedIndex::new(&policy).unwrap();
                     distribution.sample(&mut rng)
                 }
             }
@@ -153,7 +223,8 @@ pub fn play_parallel_game(player1: &ParallelPlayer, player2: &ParallelPlayer, nu
             Ok("P2 Win") => return -1.0,
             Err(_) => {
                 let player_name = match current_player {
-                    ParallelPlayer::Model(_, _) => "MCTS AI",
+                    ParallelPlayer::MctsModel(_, _) => "MCTS AI",
+                    ParallelPlayer::BaseModel(_, _) => "Base AI",
                     ParallelPlayer::MiniMax(_) => "MiniMax Bot",
                     ParallelPlayer::Random => "Random Bot"
                 };
@@ -171,8 +242,11 @@ pub fn evaluate_parallel<B: Backend>(player_1: &Player<B>, player_2: &Player<B>)
     let cache_2: PriorsCache = Arc::new(RwLock::new(HashMap::new()));
 
     let parallel_player_1 = match player_1 {
-        Player::Model(_) => {
-            ParallelPlayer::Model(sender_1, Arc::clone(&cache_1))
+        Player::MctsModel(_) => {
+            ParallelPlayer::MctsModel(sender_1, Arc::clone(&cache_1))
+        }
+        Player::BaseModel(_) => {
+            ParallelPlayer::BaseModel(sender_1, Arc::clone(&cache_1))
         }
         Player::MiniMax(n) => {
             drop(sender_1);
@@ -186,8 +260,11 @@ pub fn evaluate_parallel<B: Backend>(player_1: &Player<B>, player_2: &Player<B>)
     };
 
     let parallel_player_2 = match player_2 {
-        Player::Model(_) => {
-            ParallelPlayer::Model(sender_2, Arc::clone(&cache_2))
+        Player::MctsModel(_) => {
+            ParallelPlayer::MctsModel(sender_2, Arc::clone(&cache_2))
+        }
+        Player::BaseModel(_) => {
+            ParallelPlayer::BaseModel(sender_2, Arc::clone(&cache_2))
         }
         Player::MiniMax(n) => {
             drop(sender_2);
@@ -213,6 +290,8 @@ pub fn evaluate_parallel<B: Backend>(player_1: &Player<B>, player_2: &Player<B>)
         results
     });
 
+    let mut num_inferences = 0.0;
+    let mut avg_batch_size = 0.0;
     let mut requests_batch_1 = vec![];
     let mut requests_batch_2 = vec![];
     while !handle.is_finished() {
@@ -220,19 +299,39 @@ pub fn evaluate_parallel<B: Backend>(player_1: &Player<B>, player_2: &Player<B>)
             recv(receiver_1) -> msg => if let Ok(request) = msg {
                 requests_batch_1.push(request);
                 if receiver_1.is_empty() {
-                    let Player::Model(model_1) = player_1 else { unreachable!("No request if no model!") };
-                    process_parallel_batch(&mut requests_batch_1, model_1, &cache_1);
+                    match player_1 {
+                        Player::MctsModel(model_1) => {
+                            num_inferences += 1.0;
+                            avg_batch_size += process_parallel_batch(&mut requests_batch_1, model_1, &cache_1);
+                        }
+                        Player::BaseModel(model_1) => {
+                            num_inferences += 1.0;
+                            avg_batch_size += process_parallel_batch(&mut requests_batch_1, model_1, &cache_1);
+                        }
+                        _ => unreachable!("No request if no model!")
+                    }
                 }
             },
             recv(receiver_2) -> msg => if let Ok(request) = msg {
                 requests_batch_2.push(request);
                 if receiver_2.is_empty() {
-                    let Player::Model(model_2) = player_2 else { unreachable!("No request if no model!") };
-                    process_parallel_batch(&mut requests_batch_2, model_2, &cache_2);
+                    match player_2 {
+                        Player::MctsModel(model_2) => {
+                            num_inferences += 1.0;
+                            avg_batch_size += process_parallel_batch(&mut requests_batch_2, model_2, &cache_2);
+                        }
+                        Player::BaseModel(model_2) => {
+                            num_inferences += 1.0;
+                            avg_batch_size += process_parallel_batch(&mut requests_batch_2, model_2, &cache_2);
+                        }
+                        _ => unreachable!("No request if no model!")
+                    }
                 }
             }
         }
     }
+
+    avg_batch_size /= num_inferences;
 
     let results = handle.join().expect("Evaluation failed!");
     let mut p1_wins = 0.0;
@@ -253,6 +352,8 @@ pub fn evaluate_parallel<B: Backend>(player_1: &Player<B>, player_2: &Player<B>)
     let p2_winrate = p2_wins / EVALUATION_GAMES as f32;
 
     EvaluationResult {
+        num_inferences,
+        avg_batch_size,
         winrate,
         p1_winrate,
         p2_winrate,
@@ -271,7 +372,7 @@ pub fn sample_search_tree<B: Backend>(player1: &Player<B>, player2: &Player<B>, 
         let current_player = players[current_player_idx];
 
         let action_index = match current_player {
-            Player::Model(model) => {
+            Player::MctsModel(model) => {
                 let mut search_tree = MCTree::init(model, game.clone(), false);
                 let improved_policy = search_tree.monte_carlo_tree_search(model);
                 model_generated_trees.push(search_tree);
@@ -286,6 +387,33 @@ pub fn sample_search_tree<B: Backend>(player1: &Player<B>, player2: &Player<B>, 
                 }
                 else {
                     let distribution = WeightedIndex::new(&improved_policy).unwrap();
+                    distribution.sample(&mut rng)
+                }
+            }
+            Player::BaseModel(model) => {
+                let legal_moves = game.get_legal_moves();
+                let (policy_tensor, _value_tensor) = model.forward(game.to_tensor());
+                let mut policy: [f32; 7] = policy_tensor.into_data()
+                    .into_vec()
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+
+                for i in 0..7 {
+                    if !legal_moves.contains(&i) {
+                        policy[i] = 0.0;
+                    }
+                }
+
+                if game.get_total_moves() >= num_stochastic_moves {
+                    policy
+                        .iter()
+                        .enumerate()
+                        .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
+                        .map(|(index, _)| index)
+                        .unwrap()
+                } else {
+                    let distribution = WeightedIndex::new(&policy).unwrap();
                     distribution.sample(&mut rng)
                 }
             }
@@ -334,9 +462,10 @@ pub fn sample_search_tree<B: Backend>(player1: &Player<B>, player2: &Player<B>, 
             Ok("P2 Win") => break,
             Err(_) => {
                 let player_name = match current_player {
-                    Player::Model(_) => "MCTS AI",
-                    Player::Human => "Human player",
                     Player::MiniMax(_) => "MiniMax Bot",
+                    Player::MctsModel(_) => "MCTS AI",
+                    Player::BaseModel(_) => "Base AI",
+                    Player::Human => "Human player",
                     Player::Random => "Random Bot",
                 };
                 panic!("{} played an illegal move!", player_name);

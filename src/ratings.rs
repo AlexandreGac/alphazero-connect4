@@ -1,14 +1,21 @@
 use crate::validation::{evaluate_parallel, Player};
 use burn::prelude::*;
 
-pub fn compute_elo_rankings<B: Backend, const D: usize>(players: [Player<B>; D], base_elo: f32, pretty_print: bool) -> ([f32; D], [[f32; D]; D]) {
+pub fn compute_elo_rankings<B: Backend, const D: usize>(players: [Player<B>; D], base_elo: f32, pretty_print: bool) -> (f32, [f32; D], [[f32; D]; D]) {
     let mut winrate_matrix = [[0.5; D]; D];
+    let mut num_inferences = 0.0;
+    let mut avg_batch_size = 0.0;
     for i in 0..D {
         for j in 0..i {
             if pretty_print {
                 println!("Computing match {i} vs {j}");
             }
-            let winrate = evaluate_parallel(&players[i], &players[j]).winrate;
+            let result = evaluate_parallel(&players[i], &players[j]);
+            avg_batch_size = result.avg_batch_size * result.num_inferences + avg_batch_size * num_inferences;
+            num_inferences += result.num_inferences;
+            avg_batch_size /= num_inferences;
+
+            let winrate = result.winrate;
             winrate_matrix[j][i] = 1.0 - winrate;
             winrate_matrix[i][j] = winrate;
         }
@@ -22,7 +29,7 @@ pub fn compute_elo_rankings<B: Backend, const D: usize>(players: [Player<B>; D],
         let player_names: Vec<String> = (0..D)
             .map(|i| {
                 let name = match &players[i] {
-                    Player::Model(_) => format!("AZ{}", i),
+                    Player::MctsModel(_) => format!("AZ{}", i),
                     Player::MiniMax(_) => format!("MiniMax {}", i),
                     Player::Random => format!("Random {}", i),
                     _ => panic!("Invalid player!")
@@ -98,7 +105,7 @@ pub fn compute_elo_rankings<B: Backend, const D: usize>(players: [Player<B>; D],
         println!("{:-^width$}", " End of Report ", width = 80);
     }
 
-    (elo_rankings, winrate_matrix)
+    (avg_batch_size, elo_rankings, winrate_matrix)
 }
 
 fn compute_elos<const D: usize>(winrate_matrix: &[[f32; D]; D], base_elo: f32) -> [f32; D] {

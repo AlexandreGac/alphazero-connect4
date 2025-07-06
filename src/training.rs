@@ -54,9 +54,12 @@ pub fn train<B: AutodiffBackend>() {
 
         let start = Instant::now();
         let mut new_unique_states = 0;
-        let mut avg_search_depth = 0.0;
+        let mut avg_search_depth;
+        let mut avg_batch_size;
         loop {
-            let new_steps = run_parallel_episodes(&model.valid());
+            let (avg_bs, new_steps) = run_parallel_episodes(&model.valid());
+            avg_batch_size = avg_bs;
+            avg_search_depth = 0.0;
             let len_new_steps = new_steps.len() as f32;
             for step in new_steps {
                 avg_search_depth += step.search_depth as f32;
@@ -83,7 +86,8 @@ pub fn train<B: AutodiffBackend>() {
             duration: start.elapsed(),
             replay_buffer_size: replay_buffer.len(),
             new_unique: new_unique_states,
-            avg_search_depth
+            avg_search_depth,
+            avg_batch_size
         });
 
         let start = Instant::now();
@@ -138,7 +142,7 @@ pub fn train<B: AutodiffBackend>() {
 
         let start = Instant::now();
         let is_better = SKIP_VALIDATION || {
-            let eval = evaluate_parallel(&Player::Model(new_model.valid()), &Player::Model(model.valid()));
+            let eval = evaluate_parallel(&Player::MctsModel(new_model.valid()), &Player::MctsModel(model.valid()));
 
             logger.log(MetricUpdate::ValidationFinished {
                 duration: start.elapsed(),
@@ -162,24 +166,25 @@ pub fn train<B: AutodiffBackend>() {
             let start = Instant::now();
             let players = [
                 Player::MiniMax(4),
-                Player::Model(model.valid())
+                Player::BaseModel(model.valid())
             ];
             let model_index = players.len() - 1;
-            let (elo_ranks, winrate_matrix) = compute_elo_rankings(players, 500.0, false);
+            let (avg_batch_size, elo_ranks, winrate_matrix) = compute_elo_rankings(players, 500.0, false);
             logger.log(MetricUpdate::EvaluationFinished { 
                 duration: start.elapsed(),
                 elos: elo_ranks,
-                winrate_matrix
+                winrate_matrix,
+                avg_batch_size,
             });
 
             let opponent = Player::MiniMax(4);
             if iteration % 2 == 0 {
-                if let Some(sampled_tree) = sample_search_tree(&Player::Model(model.valid()), &opponent, 6) {
+                if let Some(sampled_tree) = sample_search_tree(&Player::MctsModel(model.valid()), &opponent, 6) {
                     logger.log(MetricUpdate::MctsTree(sampled_tree));
                 }
             }
             else {
-                if let Some(sampled_tree) = sample_search_tree(&opponent, &Player::Model(model.valid()), 6) {
+                if let Some(sampled_tree) = sample_search_tree(&opponent, &Player::MctsModel(model.valid()), 6) {
                     logger.log(MetricUpdate::MctsTree(sampled_tree));
                 }
             }
@@ -255,7 +260,7 @@ fn run_episode(mut search_tree: MCTree, sender: &Sender<InferenceRequest>, cache
 }
 
 
-fn run_parallel_episodes<B: Backend>(model: &AlphaZero<B>) -> Vec<EpisodeStep> {
+fn run_parallel_episodes<B: Backend>(model: &AlphaZero<B>) -> (f32, Vec<EpisodeStep>) {
     let (sender, receiver) = crossbeam_channel::unbounded::<InferenceRequest>();
     let cache: PriorsCache = Arc::new(RwLock::new(HashMap::new()));
     
@@ -278,19 +283,24 @@ fn run_parallel_episodes<B: Backend>(model: &AlphaZero<B>) -> Vec<EpisodeStep> {
         episodes
     });
 
+    let mut num_inferences = 0.0;
+    let mut avg_batch_size = 0.0;
     let mut requests_batch = vec![];
     while let Ok(request) = receiver.recv() {
         requests_batch.push(request);
         if receiver.is_empty() {
-            process_parallel_batch(&mut requests_batch, model, &cache);
+            num_inferences += 1.0;
+            avg_batch_size += process_parallel_batch(&mut requests_batch, model, &cache);
         }
     }
 
+    avg_batch_size /= num_inferences;
     let episodes_steps = handle.join().expect("Computation failed!");
-    episodes_steps
+    (avg_batch_size, episodes_steps)
 }
 
-pub fn process_parallel_batch<B: Backend>(requests_batch: &mut Vec<InferenceRequest>, model: &AlphaZero<B>, cache: &PriorsCache) {
+pub fn process_parallel_batch<B: Backend>(requests_batch: &mut Vec<InferenceRequest>, model: &AlphaZero<B>, cache: &PriorsCache) -> f32 {
+    let batch_size = requests_batch.len() as f32;
     let states_to_infer = requests_batch.iter()
         .map(|req| req.state.to_tensor())
         .collect::<Vec<_>>();
@@ -328,6 +338,8 @@ pub fn process_parallel_batch<B: Backend>(requests_batch: &mut Vec<InferenceRequ
         };
         response_sender.send(response).expect("An error occured!");
     }
+
+    batch_size
 }
 
 pub fn generate_symmetry(step: &EpisodeStep) -> EpisodeStep {

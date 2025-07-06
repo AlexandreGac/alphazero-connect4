@@ -19,26 +19,24 @@ use burn::prelude::*;
 use burn::{backend::{Autodiff, Cuda}, prelude::Backend, record::{FullPrecisionSettings, NamedMpkFileRecorder, Recorder}};
 use rayon::ThreadPoolBuilder;
 use crate::parameters::NUM_THREADS;
-use crate::ratings::compute_elo_rankings;
-use crate::validation::Player;
 use crate::{agent::AlphaZero, inference::play_against_model, training::train};
 
 fn main() {
-    let players = [
+    /*let players = [
         Player::Random,
         Player::MiniMax(1),
         Player::MiniMax(4),
-        Player::Model(load_model("artifacts/legacy_4_blocks_64_filters/best_model_1_elo_650.mpk")),
-        Player::Model(load_model("artifacts/models/iteration_0_elo_752.mpk")),
-        Player::Model(load_model("artifacts/models/iteration_5_elo_870.mpk")),
-        Player::Model(load_model("artifacts/models/iteration_12_elo_845.mpk")),
-        Player::Model(load_model("artifacts/models/iteration_27_elo_976.mpk")),
-        Player::Model(load_model("artifacts/models/iteration_35_elo_1003.mpk")),
-        Player::Model(load_model("artifacts/models/iteration_44_elo_897.mpk")),
+        Player::MctsModel(load_model("artifacts/legacy_4_blocks_64_filters/best_model_1_elo_650.mpk")),
+        Player::MctsModel(load_model("artifacts/models/iteration_0_elo_752.mpk")),
+        Player::MctsModel(load_model("artifacts/models/iteration_5_elo_870.mpk")),
+        Player::MctsModel(load_model("artifacts/models/iteration_12_elo_845.mpk")),
+        Player::MctsModel(load_model("artifacts/models/iteration_27_elo_976.mpk")),
+        Player::MctsModel(load_model("artifacts/models/iteration_35_elo_1003.mpk")),
+        Player::MctsModel(load_model("artifacts/models/iteration_44_elo_897.mpk")),
     ];
 
     compute_elo_rankings::<Cuda, 10>(players, 0.0, true);
-    assert!(0 == 1);
+    assert!(0 == 1);*/
 
     let args: Vec<String> = env::args().collect();
     ThreadPoolBuilder::new().num_threads(NUM_THREADS).build_global().expect("Unable to build the thread pool!");
