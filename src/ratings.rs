@@ -1,7 +1,8 @@
-use crate::validation::{evaluate_parallel, Player};
+use crate::validation::{evaluate, evaluate_parallel, Player};
 use burn::prelude::*;
+use tokio::runtime::Runtime;
 
-pub fn compute_elo_rankings<B: Backend, const D: usize>(players: [Player<B>; D], base_elo: f32, pretty_print: bool) -> (f32, [f32; D], [[f32; D]; D]) {
+pub fn compute_elo_rankings<B: Backend, const D: usize>(players: [Player<B>; D], base_elo: f32, runtime: &Runtime, pretty_print: bool) -> (f32, [f32; D], [[f32; D]; D]) {
     let mut winrate_matrix = [[0.5; D]; D];
     let mut num_inferences = 0.0;
     let mut avg_batch_size = 0.0;
@@ -10,6 +11,7 @@ pub fn compute_elo_rankings<B: Backend, const D: usize>(players: [Player<B>; D],
             if pretty_print {
                 println!("Computing match {i} vs {j}");
             }
+            //let result = runtime.block_on(evaluate(&players[i], &players[j]));
             let result = evaluate_parallel(&players[i], &players[j]);
             avg_batch_size = result.avg_batch_size * result.num_inferences + avg_batch_size * num_inferences;
             num_inferences += result.num_inferences;

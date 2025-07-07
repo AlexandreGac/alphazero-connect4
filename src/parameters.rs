@@ -17,7 +17,7 @@ pub const DIRICHLET_ALPHA: f32 = 1.0;
 pub const DIRICHLET_EPSILON: f32 = 0.25;
 
 pub const TEMPERATURE_ANNEALING: usize = 24;    // 12 moves each
-pub const NUM_SIMULATIONS: usize = 800;
+pub const NUM_SIMULATIONS: usize = 1;
 pub const TEMPERATURE: f32 = 1.0;
 pub const C_PUCT: f32 = 3.0;
 

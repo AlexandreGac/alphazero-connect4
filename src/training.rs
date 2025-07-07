@@ -1,3 +1,4 @@
+use core::time;
 use std::{collections::HashMap, sync::{Arc, RwLock}, thread, time::Instant, vec};
 
 use burn::{module::{AutodiffModule, Module}, optim::{AdamWConfig, GradientsParams, Optimizer}, prelude::Backend, record::{FullPrecisionSettings, NamedMpkFileRecorder}, tensor::{backend::AutodiffBackend, cast::ToElement, Tensor}};
@@ -5,6 +6,7 @@ use crossbeam_channel::Sender;
 use rand::prelude::*;
 use rayon::prelude::*;
 use rand::distr::weighted::WeightedIndex;
+use tokio::{runtime, sync::mpsc::{self, UnboundedSender}, task::JoinSet};
 
 use crate::{agent::AlphaZero, connect4::Connect4, logger::{MetricUpdate, TuiLogger}, memory::ReplayBuffer, parameters::{BATCH_SIZE, LEARNING_RATE, MIN_REPLAY_SIZE, NUM_EPISODES, NUM_ITERATIONS, NUM_TRAIN_STEPS, SEED, SKIP_VALIDATION, TEMPERATURE_ANNEALING, WEIGHT_DECAY, WIN_RATE_THRESHOLD}, ratings::compute_elo_rankings, tree::MCTree, validation::{evaluate_parallel, sample_search_tree, Player}};
 
@@ -21,22 +23,34 @@ pub struct CacheEntry {
     pub value: f32,
 }
 
+pub struct AsyncInferenceRequest {
+    pub state: Connect4,
+    pub response_sender: tokio::sync::oneshot::Sender<InferenceResult>,
+}
+
 pub struct InferenceRequest {
     pub state: Connect4,
     pub response_sender: Sender<InferenceResult>,
 }
 
+#[derive(Debug)]
 pub struct InferenceResult {
     pub policy: [f32; 7],
     pub value: f32,
 }
 
 pub type PriorsCache = Arc<RwLock<HashMap<[[i32; 6]; 7], CacheEntry>>>;
+pub type AsyncPriorsCache = Arc<tokio::sync::RwLock<HashMap<[[i32; 6]; 7], CacheEntry>>>;
 
 pub fn train<B: AutodiffBackend>() {
     B::seed(SEED);
     let mut rng = rand::rng();
     let logger = TuiLogger::new();
+    let runtime = runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()
+        .expect("Enable to build async runtime!");
 
     let mut model = AlphaZero::<B>::new();
     //let evaluator = load_model::<B>("artifacts/models/best_model_1_elo_650.mpk");
@@ -57,7 +71,11 @@ pub fn train<B: AutodiffBackend>() {
         let mut avg_search_depth;
         let mut avg_batch_size;
         loop {
-            let (avg_bs, new_steps) = run_parallel_episodes(&model.valid());
+            let (avg_bs, new_steps) = runtime.block_on(
+                run_async_episodes(&model.valid())
+            );
+            //let (avg_bs, new_steps) = run_parallel_episodes(&model.valid());
+
             avg_batch_size = avg_bs;
             avg_search_depth = 0.0;
             let len_new_steps = new_steps.len() as f32;
@@ -169,7 +187,10 @@ pub fn train<B: AutodiffBackend>() {
                 Player::BaseModel(model.valid())
             ];
             let model_index = players.len() - 1;
-            let (avg_batch_size, elo_ranks, winrate_matrix) = compute_elo_rankings(players, 500.0, false);
+            let (avg_batch_size, elo_ranks, winrate_matrix) = compute_elo_rankings(
+                players, 500.0, &runtime, false
+            );
+            
             logger.log(MetricUpdate::EvaluationFinished { 
                 duration: start.elapsed(),
                 elos: elo_ranks,
@@ -259,7 +280,6 @@ fn run_episode(mut search_tree: MCTree, sender: &Sender<InferenceRequest>, cache
     history
 }
 
-
 fn run_parallel_episodes<B: Backend>(model: &AlphaZero<B>) -> (f32, Vec<EpisodeStep>) {
     let (sender, receiver) = crossbeam_channel::unbounded::<InferenceRequest>();
     let cache: PriorsCache = Arc::new(RwLock::new(HashMap::new()));
@@ -297,6 +317,140 @@ fn run_parallel_episodes<B: Backend>(model: &AlphaZero<B>) -> (f32, Vec<EpisodeS
     avg_batch_size /= num_inferences;
     let episodes_steps = handle.join().expect("Computation failed!");
     (avg_batch_size, episodes_steps)
+}
+
+async fn run_async_episode(mut search_tree: MCTree, sender: &UnboundedSender<AsyncInferenceRequest>, cache: &AsyncPriorsCache) -> Vec<EpisodeStep> {
+    let mut game = Connect4::new();
+    let mut history = vec![];
+
+    let result = loop {
+        let improved_policy = search_tree.async_monte_carlo_tree_search(sender, cache).await;
+        let search_depth = search_tree.max_subtree_depth();
+        let turn = game.get_turn();
+
+        history.push(EpisodeStep {
+            state: game.clone(),
+            improved_policy,
+            final_value: turn,
+            search_depth
+        });
+
+        let action_index = if game.get_total_moves() >= TEMPERATURE_ANNEALING {
+            improved_policy
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
+                .map(|(index, _)| index)
+                .unwrap()
+        }
+        else {
+            let distribution = WeightedIndex::new(&improved_policy).unwrap();
+            distribution.sample(&mut rand::rng())
+        };
+
+        match game.play(action_index) {
+            Ok("Game in progress") => search_tree = search_tree.traverse_new(action_index, true),
+            Ok("Draw") => break 0.0,
+            Ok(_) => break turn,
+            Err(_) => panic!("The model played an illegal move!")
+        }
+    };
+
+    for episode_step in &mut history {
+        episode_step.final_value *= result;
+    }
+
+    history
+}
+
+async fn run_async_episodes<B: Backend>(model: &AlphaZero<B>) -> (f32, Vec<EpisodeStep>) {
+    let (sender, mut receiver) = mpsc::unbounded_channel::<AsyncInferenceRequest>();
+    let cache: AsyncPriorsCache = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+
+    let game = Connect4::new();
+    let (policy_tensor, _value_tensor) = model.forward(game.to_tensor());
+    let policy = policy_tensor.into_data()
+        .into_vec()
+        .unwrap()
+        .try_into()
+        .unwrap();
+
+    let mut tasks = JoinSet::new();
+    for episode in 0..NUM_EPISODES {
+        let game = game.clone();
+        let sender = sender.clone();
+        let cache = cache.clone();
+        tasks.spawn(async move {
+            /*println!(
+                "Thread number [{:?}] started the work {episode}",
+                std::thread::current().id(),
+            );*/
+            let search_tree = MCTree::new(policy, &game, true);
+            run_async_episode(search_tree, &sender, &cache).await
+        });
+    }
+
+    drop(sender);
+
+    let mut num_inferences = 0.0;
+    let mut avg_batch_size = 0.0;
+    let mut requests_batch = vec![];
+    
+    while receiver.recv_many(&mut requests_batch, 1024).await > 0 {
+        num_inferences += 1.0;
+        avg_batch_size += process_batch(&mut requests_batch, model, &cache).await;
+        thread::sleep(time::Duration::new(0, 1000));
+    }
+
+    avg_batch_size /= num_inferences;
+    let result = tasks.join_all().await;
+    (avg_batch_size, result.into_iter().flatten().collect())
+}
+
+pub async fn process_batch<B: Backend>(requests_batch: &mut Vec<AsyncInferenceRequest>, model: &AlphaZero<B>, cache: &AsyncPriorsCache) -> f32 {
+    let batch_size = requests_batch.len() as f32;
+    //println!("\nBatch size: {batch_size}");
+    let states_to_infer = requests_batch.iter()
+        .map(|req| req.state.to_tensor())
+        .collect::<Vec<_>>();
+
+    let raw_states = requests_batch.iter()
+        .map(|req| req.state.get_state())
+        .collect::<Vec<_>>();
+    
+    let response_senders = requests_batch.drain(..)
+        .map(|req| req.response_sender)
+        .collect::<Vec<_>>();
+
+    let state_tensor = Tensor::cat(states_to_infer, 0);
+
+    let (policy_tensor, value_tensor) = model.forward(state_tensor);
+
+    let policies = policy_tensor.iter_dim(0).map(|p| {
+        p.into_data()
+            .into_vec()
+            .unwrap()
+            .try_into()
+            .unwrap()
+    }).collect::<Vec<[f32; 7]>>();
+
+    let values = value_tensor.iter_dim(0).map(|v| {
+        v.into_scalar().to_f32()
+    }).collect::<Vec<f32>>();
+
+    let mut cache_writer = cache.write().await;
+
+    for (i, response_sender) in response_senders.into_iter().enumerate() {
+        cache_writer.insert(raw_states[i], CacheEntry { policy: policies[i], value: values[i] });
+        let response = InferenceResult {
+            policy: policies[i],
+            value: values[i],
+        };
+        response_sender.send(response).expect("An error occured!");
+    }
+
+    //println!("End of processing [{:?}]\n", std::thread::current().id());
+    batch_size
 }
 
 pub fn process_parallel_batch<B: Backend>(requests_batch: &mut Vec<InferenceRequest>, model: &AlphaZero<B>, cache: &PriorsCache) -> f32 {
