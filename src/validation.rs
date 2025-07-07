@@ -1,12 +1,10 @@
-use std::{collections::HashMap, io, sync::{Arc, RwLock}, thread};
+use std::{collections::HashMap, io, sync::Arc};
 
-use crate::{agent::AlphaZero, connect4::Connect4, parameters::EVALUATION_GAMES, training::{process_batch, process_parallel_batch, AsyncInferenceRequest, AsyncPriorsCache, InferenceRequest, InferenceResult, PriorsCache}, tree::MCTree};
+use crate::{agent::AlphaZero, connect4::Connect4, parameters::EVALUATION_GAMES, training::{process_batch, InferenceRequest, InferenceResult, PriorsCache}, tree::MCTree};
 use burn::prelude::*;
-use crossbeam_channel::Sender;
 use rand::prelude::*;
 use rand::{distr::weighted::WeightedIndex, seq::IndexedRandom};
-use rayon::prelude::*;
-use tokio::{sync::mpsc::{self, UnboundedSender}, task::JoinSet};
+use tokio::{sync::{mpsc::{self, UnboundedSender}, oneshot::channel, RwLock}, task::JoinSet};
 
 pub struct EvaluationResult {
     pub num_inferences: f32,
@@ -137,243 +135,18 @@ pub fn play_one_game<B: Backend>(player1: &Player<B>, player2: &Player<B>, num_s
     }
 }
 
-pub enum ParallelPlayer {
-    MctsModel(Sender<InferenceRequest>, PriorsCache),
-    BaseModel(Sender<InferenceRequest>, PriorsCache),
-    MiniMax(u32),
-    Random
-}
-
-pub fn play_parallel_game(player1: &ParallelPlayer, player2: &ParallelPlayer, num_stochastic_moves: usize) -> f32 {
-    let mut game = Connect4::new();
-    let mut rng = rand::rng();
-    let players = [player1, player2];
-
-    loop {
-        let current_player_idx = if game.get_turn() > 0.0 { 0 } else { 1 };
-        let current_player = players[current_player_idx];
-
-        let action_index = match current_player {
-            ParallelPlayer::MctsModel(sender, cache) => {
-                let mut search_tree = MCTree::init_parallel(sender, cache, &game, false);
-                let improved_policy = search_tree.parallel_monte_carlo_tree_search(sender, cache);
-
-                if game.get_total_moves() >= num_stochastic_moves {
-                    improved_policy
-                        .iter()
-                        .enumerate()
-                        .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
-                        .map(|(index, _)| index)
-                        .unwrap()
-                }
-                else {
-                    let distribution = WeightedIndex::new(&improved_policy).unwrap();
-                    distribution.sample(&mut rng)
-                }
-            }
-            ParallelPlayer::BaseModel(sender, cache) => {
-                let cache_reader = cache.read().expect("Impossible to acquire read lock!");
-                let mut policy = if let Some(entry) = cache_reader.get(&game.get_state()) {
-                    entry.policy
-                }
-                else {
-                    // TRES IMPORTANT POUR PERMETTRE L'ECRITURE ET LE RENVOI DES REPONSES
-                    drop(cache_reader);
-
-                    let (response_sender, response_receiver) = crossbeam_channel::bounded(1);
-                    sender.send(InferenceRequest {
-                        state: game.clone(),
-                        response_sender: response_sender,
-                    }).expect("Failed to send request!");
-
-                    let InferenceResult { policy, .. } = response_receiver.recv().expect("No result provided!");
-                    policy
-                };
-
-                let legal_moves = game.get_legal_moves();
-                for i in 0..7 {
-                    if !legal_moves.contains(&i) {
-                        policy[i] = 0.0;
-                    }
-                }
-
-                if game.get_total_moves() >= num_stochastic_moves {
-                    policy
-                        .iter()
-                        .enumerate()
-                        .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
-                        .map(|(index, _)| index)
-                        .unwrap()
-                } else {
-                    let distribution = WeightedIndex::new(&policy).unwrap();
-                    distribution.sample(&mut rng)
-                }
-            }
-            ParallelPlayer::MiniMax(n) => {
-                game.find_best_move(*n).expect("No best move found!")
-            }
-            ParallelPlayer::Random => {
-                let legal_moves = game.get_legal_moves();
-                *legal_moves.choose(&mut rng).unwrap()
-            }
-        };
-
-        match game.play(action_index) {
-            Ok("Draw") => return 0.0,
-            Ok("P1 Win") => return 1.0,
-            Ok("P2 Win") => return -1.0,
-            Err(_) => {
-                let player_name = match current_player {
-                    ParallelPlayer::MctsModel(_, _) => "MCTS AI",
-                    ParallelPlayer::BaseModel(_, _) => "Base AI",
-                    ParallelPlayer::MiniMax(_) => "MiniMax Bot",
-                    ParallelPlayer::Random => "Random Bot"
-                };
-                panic!("{} played an illegal move!", player_name);
-            }
-            Ok(_) => continue,
-        }
-    }
-}
-
-pub fn evaluate_parallel<B: Backend>(player_1: &Player<B>, player_2: &Player<B>) -> EvaluationResult {
-    let (sender_1, receiver_1) = crossbeam_channel::unbounded::<InferenceRequest>();
-    let (sender_2, receiver_2) = crossbeam_channel::unbounded::<InferenceRequest>();
-    let cache_1: PriorsCache = Arc::new(RwLock::new(HashMap::new()));
-    let cache_2: PriorsCache = Arc::new(RwLock::new(HashMap::new()));
-
-    let parallel_player_1 = match player_1 {
-        Player::MctsModel(_) => {
-            ParallelPlayer::MctsModel(sender_1, Arc::clone(&cache_1))
-        }
-        Player::BaseModel(_) => {
-            ParallelPlayer::BaseModel(sender_1, Arc::clone(&cache_1))
-        }
-        Player::MiniMax(n) => {
-            drop(sender_1);
-            ParallelPlayer::MiniMax(*n)
-        },
-        Player::Random => {
-            drop(sender_1);
-            ParallelPlayer::Random
-        },
-        _ => panic!("Unable to compute winrate of this player!")
-    };
-
-    let parallel_player_2 = match player_2 {
-        Player::MctsModel(_) => {
-            ParallelPlayer::MctsModel(sender_2, Arc::clone(&cache_2))
-        }
-        Player::BaseModel(_) => {
-            ParallelPlayer::BaseModel(sender_2, Arc::clone(&cache_2))
-        }
-        Player::MiniMax(n) => {
-            drop(sender_2);
-            ParallelPlayer::MiniMax(*n)
-        },
-        Player::Random => {
-            drop(sender_2);
-            ParallelPlayer::Random
-        },
-        _ => panic!("Unable to compute winrate of this player!")
-    };
-    
-    let handle = thread::spawn(move || {
-        let results = (0..EVALUATION_GAMES).into_par_iter().map(|i| {
-            let result = if i % 2 == 0 {
-                play_parallel_game(&parallel_player_1, &parallel_player_2, 6)
-            } else {
-                -play_parallel_game(&parallel_player_2, &parallel_player_1, 6)
-            };
-            result
-        }).collect::<Vec<_>>();
-
-        results
-    });
-
-    let mut num_inferences = 0.0;
-    let mut avg_batch_size = 0.0;
-    let mut requests_batch_1 = vec![];
-    let mut requests_batch_2 = vec![];
-    while !handle.is_finished() {
-        crossbeam_channel::select! {
-            recv(receiver_1) -> msg => if let Ok(request) = msg {
-                requests_batch_1.push(request);
-                if receiver_1.is_empty() {
-                    match player_1 {
-                        Player::MctsModel(model_1) => {
-                            num_inferences += 1.0;
-                            avg_batch_size += process_parallel_batch(&mut requests_batch_1, model_1, &cache_1);
-                        }
-                        Player::BaseModel(model_1) => {
-                            num_inferences += 1.0;
-                            avg_batch_size += process_parallel_batch(&mut requests_batch_1, model_1, &cache_1);
-                        }
-                        _ => unreachable!("No request if no model!")
-                    }
-                }
-            },
-            recv(receiver_2) -> msg => if let Ok(request) = msg {
-                requests_batch_2.push(request);
-                if receiver_2.is_empty() {
-                    match player_2 {
-                        Player::MctsModel(model_2) => {
-                            num_inferences += 1.0;
-                            avg_batch_size += process_parallel_batch(&mut requests_batch_2, model_2, &cache_2);
-                        }
-                        Player::BaseModel(model_2) => {
-                            num_inferences += 1.0;
-                            avg_batch_size += process_parallel_batch(&mut requests_batch_2, model_2, &cache_2);
-                        }
-                        _ => unreachable!("No request if no model!")
-                    }
-                }
-            }
-        }
-    }
-
-    avg_batch_size /= num_inferences;
-
-    let results = handle.join().expect("Evaluation failed!");
-    let mut p1_wins = 0.0;
-    let mut draws = 0.0;
-
-    for result in results {
-        if result > 0.0 {
-            p1_wins += 1.0;
-        } else if result == 0.0 {
-            draws += 1.0;
-        }
-    }
-
-    let winrate = (p1_wins + draws / 2.0) / EVALUATION_GAMES as f32;
-    let p2_wins = EVALUATION_GAMES as f32 - p1_wins - draws;
-    let p1_winrate = p1_wins / EVALUATION_GAMES as f32;
-    let drawrate = draws / EVALUATION_GAMES as f32;
-    let p2_winrate = p2_wins / EVALUATION_GAMES as f32;
-
-    EvaluationResult {
-        num_inferences,
-        avg_batch_size,
-        winrate,
-        p1_winrate,
-        p2_winrate,
-        drawrate
-    }
-}
-
 pub enum AsyncPlayer {
-    MctsModel(UnboundedSender<AsyncInferenceRequest>, AsyncPriorsCache),
-    BaseModel(UnboundedSender<AsyncInferenceRequest>, AsyncPriorsCache),
+    MctsModel(UnboundedSender<InferenceRequest>, PriorsCache),
+    BaseModel(UnboundedSender<InferenceRequest>, PriorsCache),
     MiniMax(u32),
     Random
 }
 
 pub async fn evaluate<B: Backend>(player_1: &Player<B>, player_2: &Player<B>) -> EvaluationResult {
-    let (sender_1, mut receiver_1) = mpsc::unbounded_channel::<AsyncInferenceRequest>();
-    let (sender_2, mut receiver_2) = mpsc::unbounded_channel::<AsyncInferenceRequest>();
-    let cache_1: AsyncPriorsCache = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
-    let cache_2: AsyncPriorsCache = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+    let (sender_1, mut receiver_1) = mpsc::unbounded_channel::<InferenceRequest>();
+    let (sender_2, mut receiver_2) = mpsc::unbounded_channel::<InferenceRequest>();
+    let cache_1: PriorsCache = Arc::new(RwLock::new(HashMap::new()));
+    let cache_2: PriorsCache = Arc::new(RwLock::new(HashMap::new()));
 
     let mut tasks = JoinSet::new();
     for i in 0..EVALUATION_GAMES {
@@ -532,8 +305,8 @@ async fn play_evaluation_game(player_1: &AsyncPlayer, player_2: &AsyncPlayer, nu
                 else {
                     drop(cache_reader);
 
-                    let (response_sender, response_receiver) = tokio::sync::oneshot::channel();
-                    sender.send(AsyncInferenceRequest {
+                    let (response_sender, response_receiver) = channel();
+                    sender.send(InferenceRequest {
                         state: game.clone(),
                         response_sender: response_sender,
                     }).expect("Failed to send request!");

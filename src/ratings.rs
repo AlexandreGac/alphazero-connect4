@@ -1,4 +1,4 @@
-use crate::validation::{evaluate, evaluate_parallel, Player};
+use crate::validation::{evaluate, Player};
 use burn::prelude::*;
 use tokio::runtime::Runtime;
 
@@ -11,8 +11,7 @@ pub fn compute_elo_rankings<B: Backend, const D: usize>(players: [Player<B>; D],
             if pretty_print {
                 println!("Computing match {i} vs {j}");
             }
-            //let result = runtime.block_on(evaluate(&players[i], &players[j]));
-            let result = evaluate_parallel(&players[i], &players[j]);
+            let result = runtime.block_on(evaluate(&players[i], &players[j]));
             avg_batch_size = result.avg_batch_size * result.num_inferences + avg_batch_size * num_inferences;
             num_inferences += result.num_inferences;
             avg_batch_size /= num_inferences;

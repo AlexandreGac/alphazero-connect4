@@ -6,7 +6,7 @@ pub const REPLAY_BUFFER_SIZE: usize = 100_000;
 pub const MIN_REPLAY_SIZE: usize = 20_000;
 pub const NUM_ITERATIONS: usize = 1000;
 pub const NUM_EPISODES: usize = 400;
-pub const NUM_THREADS: usize = 64;
+pub const NUM_THREADS: usize = 8;
 
 pub const NUM_TRAIN_STEPS: usize = 40;
 pub const BATCH_SIZE: usize = 512;

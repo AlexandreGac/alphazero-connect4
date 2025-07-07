@@ -17,8 +17,6 @@ use std::env;
 
 use burn::prelude::*;
 use burn::{backend::{Autodiff, Cuda}, prelude::Backend, record::{FullPrecisionSettings, NamedMpkFileRecorder, Recorder}};
-use rayon::ThreadPoolBuilder;
-use crate::parameters::NUM_THREADS;
 use crate::{agent::AlphaZero, inference::play_against_model, training::train};
 
 fn main() {
@@ -39,7 +37,6 @@ fn main() {
     assert!(0 == 1);*/
 
     let args: Vec<String> = env::args().collect();
-    ThreadPoolBuilder::new().num_threads(NUM_THREADS).build_global().expect("Unable to build the thread pool!");
 
     if args.len() == 2 {
         let model_path = &args[1];

@@ -1,12 +1,11 @@
 use std::{
     collections::VecDeque,
     io::{self, stdout},
-    sync::{Arc, Mutex},
+    sync::{mpsc::{channel, Sender, Receiver}, Arc, Mutex},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
-use crossbeam_channel::{Receiver, Sender};
 use crossterm::{
     event::{self, Event, KeyCode},
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -226,7 +225,7 @@ pub struct TuiLogger {
 
 impl TuiLogger {
     pub fn new() -> Self {
-        let (sender, receiver) = crossbeam_channel::unbounded();
+        let (sender, receiver) = channel();
         let state = Arc::new(Mutex::new(TuiState::new()));
 
         let ui_state = Arc::clone(&state);
