@@ -14,20 +14,20 @@ use crossterm::{
 use ratatui::{
     prelude::*,
     widgets::{
-        Axis, Block, Borders, Chart, Dataset, GraphType, Paragraph, Row, Table,
-        Wrap,
+        Axis, Block, Borders, Chart, Dataset, GraphType, Paragraph, Row, Table, Wrap
     }
 };
 
-use crate::{parameters::{SKIP_VALIDATION, WIN_RATE_THRESHOLD}, tree::MCTree, viewer::{mcts_ui, TreeViewerState}};
+use crate::{memory::{render_replay_buffer_panel, ReplaySampleWithPrediction, ReplayViewerState}, parameters::{BATCH_SIZE, SKIP_VALIDATION, WIN_RATE_THRESHOLD}, tree::{draw_board_view, draw_stats_table, MCTree, TreeViewerState}};
 
-const LOG_BUFFER_SIZE: usize = 100;
-const CHART_HISTORY_SIZE: usize = 200;
+const LOG_BUFFER_SIZE: usize = 512;
+const CHART_HISTORY_SIZE: usize = 512;
 
 #[derive(Debug, Clone)]
-enum ViewMode {
+pub enum ViewMode {
     Stats,
     Mcts,
+    ReplayBuffer
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +50,7 @@ pub enum MetricUpdate {
     ValidationFinished {
         duration: Duration,
         win_rate: f32,
+        avg_batch_size: f32
     },
     EvaluationFinished {
         duration: Duration,
@@ -57,39 +58,45 @@ pub enum MetricUpdate {
         avg_batch_size: f32,
         winrate_matrix: [[f32; 2]; 2]
     },
+    ReplayBufferSample(Vec<ReplaySampleWithPrediction>),
     GeneralLog(String),
     MctsTree(MCTree),
     Shutdown,
 }
 
 #[derive(Debug, Clone)]
-struct TuiState {
-    start_time: Instant,
-    current_iteration: usize,
-    current_phase: String,
-    phase_start_time: Instant,
-    should_quit: bool,
-    log_messages: VecDeque<String>,
+pub struct TuiState {
+    pub start_time: Instant,
+    pub current_iteration: usize,
+    pub current_phase: String,
+    pub phase_start_time: Instant,
+    pub should_quit: bool,
+    pub log_messages: VecDeque<String>,
+    pub log_scroll: usize,
+    pub log_autoscroll: bool,
 
-    policy_loss_history: VecDeque<(f64, f64)>,
-    value_loss_history: VecDeque<(f64, f64)>,
-    elo_history: VecDeque<(f64, f64)>,
+    pub policy_loss_history: VecDeque<(f64, f64)>,
+    pub value_loss_history: VecDeque<(f64, f64)>,
+    pub elo_history: VecDeque<(f64, f64)>,
 
-    last_self_play_duration: Option<Duration>,
-    last_train_duration: Option<Duration>,
-    last_val_duration: Option<Duration>,
-    last_eval_duration: Option<Duration>,
-    replay_buffer_size: usize,
-    new_unique: usize,
-    avg_search_depth: f32,
-    latest_win_rate: f32,
-    latest_elo: f32,
+    pub last_self_play_duration: Option<Duration>,
+    pub last_train_duration: Option<Duration>,
+    pub last_val_duration: Option<Duration>,
+    pub last_eval_duration: Option<Duration>,
+    pub replay_buffer_size: usize,
+    pub new_unique: usize,
+    pub avg_search_depth: f32,
+    pub latest_win_rate: f32,
+    pub latest_elo: f32,
 
-    latest_eval_avg_batch_size: f32,
-    latest_sp_avg_batch_size: f32,
+    pub latest_eval_avg_batch_size: f32,
+    pub latest_valid_avg_batch_size: f32,
+    pub latest_sp_avg_batch_size: f32,
 
-    view_mode: ViewMode,
-    tree_viewer_state: Option<TreeViewerState>
+    pub view_mode: ViewMode,
+    pub tree_viewer_state: Option<TreeViewerState>,
+    pub replay_buffer_sample: Vec<ReplaySampleWithPrediction>,
+    pub replay_viewer_state: ReplayViewerState,
 }
 
 impl TuiState {
@@ -101,6 +108,9 @@ impl TuiState {
             phase_start_time: Instant::now(),
             should_quit: false,
             log_messages: VecDeque::with_capacity(LOG_BUFFER_SIZE),
+            log_scroll: 0,
+            log_autoscroll: true,
+
             policy_loss_history: VecDeque::new(),
             value_loss_history: VecDeque::new(),
             elo_history: VecDeque::from(vec![]),
@@ -115,10 +125,13 @@ impl TuiState {
             latest_elo: 0.0,
 
             latest_eval_avg_batch_size: 0.0,
+            latest_valid_avg_batch_size: 0.0,
             latest_sp_avg_batch_size: 0.0,
 
             view_mode: ViewMode::Stats,
-            tree_viewer_state: None
+            tree_viewer_state: None,
+            replay_buffer_sample: vec![],
+            replay_viewer_state: ReplayViewerState::new(),
         }
     }
 
@@ -178,9 +191,11 @@ impl TuiState {
             MetricUpdate::ValidationFinished {
                 duration,
                 win_rate,
+                avg_batch_size
             } => {
                 let next_phase = if win_rate >= WIN_RATE_THRESHOLD { "Evaluation" } else { "Pending Next Iteration" }.to_string();
                 set_phase(next_phase);
+                self.latest_valid_avg_batch_size = avg_batch_size;
                 self.last_val_duration = Some(duration);
                 self.latest_win_rate = win_rate;
             }
@@ -198,15 +213,41 @@ impl TuiState {
                     elos[model_index]
                 ));
             }
+            MetricUpdate::ReplayBufferSample(sample) => {
+                match self.view_mode {
+                    ViewMode::ReplayBuffer => {
+                        self.add_log(format!(
+                            "Received {} samples from replay buffer. Discarded.",
+                            sample.len()
+                        ));
+                    }
+                    _ => {
+                        self.add_log(format!(
+                            "Received {} samples from replay buffer. Press 'Tab' to view.",
+                            sample.len()
+                        ));
+                        self.replay_buffer_sample = sample;
+                        if let Some(selected) = self.replay_viewer_state.selected() {
+                            if selected >= self.replay_buffer_sample.len() {
+                                self.replay_viewer_state.scroll_state.select(
+                                    self.replay_buffer_sample.len().checked_sub(1)
+                                );
+                            }
+                        } else if !self.replay_buffer_sample.is_empty() {
+                            self.replay_viewer_state.scroll_state.select(Some(0));
+                        }
+                    }
+                }
+            },
             MetricUpdate::GeneralLog(msg) => self.add_log(msg),
             MetricUpdate::MctsTree(tree) => {
                 match self.view_mode {
-                    ViewMode::Stats => {
-                        self.tree_viewer_state = Some(TreeViewerState::new(tree));
-                        self.add_log("MCTS tree received. Press 'Tab' to view.".to_string());
-                    }
                     ViewMode::Mcts => {
                         self.add_log("MCTS tree received. Discarded".to_string());
+                    }
+                    _ => {
+                        self.tree_viewer_state = Some(TreeViewerState::new(tree));
+                        self.add_log("MCTS tree received. Press 'Tab' to view.".to_string());
                     }
                 }
             }
@@ -272,24 +313,7 @@ fn run_ui_loop(
 
         terminal.draw(|frame| {
             let mut state_guard = state.lock().unwrap();
-            match state_guard.view_mode {
-                ViewMode::Stats => ui(frame, &state_guard),
-                ViewMode::Mcts => {
-                    if let Some(tree_viewer) = state_guard.tree_viewer_state.as_mut() {
-                        mcts_ui(frame, tree_viewer);
-                    } else {
-                        let msg = Paragraph::new(
-                            "No MCTS tree data available.
-                                \n\nA tree will be sent here after a game or validation.
-                                \nPress TAB or to return to the Stats Panel.",
-                        )
-                        .alignment(Alignment::Center)
-                        .wrap(Wrap { trim: true })
-                        .block(Block::default().title("MCTS Viewer").borders(Borders::ALL));
-                        frame.render_widget(msg, frame.area());
-                    }
-                },
-            }
+            ui(frame, &mut state_guard);
         })?;
 
         if crossterm::event::poll(tick_rate.saturating_sub(last_tick.elapsed()))? {
@@ -302,21 +326,45 @@ fn run_ui_loop(
                     if key.code == KeyCode::Tab {
                         state_guard.view_mode = match state_guard.view_mode  {
                             ViewMode::Stats => ViewMode::Mcts,
-                            ViewMode::Mcts => ViewMode::Stats
+                            ViewMode::Mcts => ViewMode::ReplayBuffer,
+                            ViewMode::ReplayBuffer => ViewMode::Stats,
                         };
                     }
 
-                    if matches!(state_guard.view_mode, ViewMode::Mcts) {
-                        if let Some(tree_viewer) = state_guard.tree_viewer_state.as_mut() {
+                    match state_guard.view_mode {
+                        ViewMode::Stats => {
                             match key.code {
-                                KeyCode::Down | KeyCode::Char('j') => tree_viewer.next_action(),
-                                KeyCode::Up | KeyCode::Char('k') => tree_viewer.previous_action(),
-                                KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h') => {
-                                    tree_viewer.ascend();
+                                KeyCode::Down => {
+                                    state_guard.log_scroll = state_guard.log_scroll.saturating_add(1);
+                                    state_guard.log_autoscroll = false;
                                 }
-                                KeyCode::Right | KeyCode::Enter | KeyCode::Char('l') => {
-                                    tree_viewer.descend();
+                                KeyCode::Up => {
+                                    state_guard.log_scroll = state_guard.log_scroll.saturating_sub(1);
+                                    state_guard.log_autoscroll = false;
                                 }
+                                _ => {}
+                            }
+                        }
+                        ViewMode::Mcts => {
+                            if let Some(tree_viewer) = state_guard.tree_viewer_state.as_mut() {
+                                match key.code {
+                                    KeyCode::Down => tree_viewer.next_action(),
+                                    KeyCode::Up => tree_viewer.previous_action(),
+                                    KeyCode::Left  => {
+                                        tree_viewer.ascend();
+                                    }
+                                    KeyCode::Right => {
+                                        tree_viewer.descend();
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        ViewMode::ReplayBuffer => {
+                            let num_items = state_guard.replay_buffer_sample.len();
+                             match key.code {
+                                KeyCode::Down => state_guard.replay_viewer_state.next(num_items),
+                                KeyCode::Up => state_guard.replay_viewer_state.previous(num_items),
                                 _ => {}
                             }
                         }
@@ -339,7 +387,7 @@ fn run_ui_loop(
     Ok(())
 }
 
-fn ui(frame: &mut Frame, state: &TuiState) {
+fn ui(frame: &mut Frame, state: &mut TuiState) {
     let main_layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -349,7 +397,12 @@ fn ui(frame: &mut Frame, state: &TuiState) {
         .split(frame.area());
 
     let title = Paragraph::new(format!(
-        "AlphaZero Training | Iteration: {} | Phase: {} | Elapsed: {:.1?}",
+        "AlphaZero Training | {} (Tab to switch panel) | Iteration: {} | Phase: {} | Elapsed: {:.1?}",
+        match state.view_mode {
+            ViewMode::Stats        => "General Statistics",
+            ViewMode::Mcts         => "Tree Search Viewer",
+            ViewMode::ReplayBuffer => "Replay Memory View",
+        },
         state.current_iteration, state.current_phase, state.start_time.elapsed()
     ))
     .style(Style::default().fg(Color::Yellow))
@@ -373,20 +426,50 @@ fn ui(frame: &mut Frame, state: &TuiState) {
         .split(content_layout[0]);
 
     render_stats_table(frame, left_column_layout[0], state);
+
+    match state.view_mode {
+        ViewMode::Stats => {
+            render_charts(frame, content_layout[1], state);
+        },
+        ViewMode::Mcts => {
+            render_mcts_panel(frame, content_layout[1], state);
+        },
+        ViewMode::ReplayBuffer => {
+            render_replay_buffer_panel(frame, content_layout[1], state);
+        },
+    }
     
     let log_text: Vec<Line> = state
         .log_messages
         .iter()
-        .rev()
         .map(|msg| Line::from(msg.as_str()))
         .collect();
 
+    let log_panel_height = left_column_layout[1].height.saturating_sub(2) as usize;
+    let max_scroll = log_text.len().saturating_sub(log_panel_height);
+
+    if state.log_scroll >= max_scroll {
+        state.log_autoscroll = true;
+    }
+    
+    if state.log_autoscroll {
+        state.log_scroll = max_scroll;
+    } else {
+        state.log_scroll = state.log_scroll.min(max_scroll);
+    }
+
+    let log_title = if matches!(state.view_mode, ViewMode::Stats) {
+        "Logs (q: quit, ↑/↓: scroll)"
+    } else {
+        "Logs (q: quit)"
+    };
+
     let log_panel = Paragraph::new(log_text)
         .wrap(Wrap { trim: true })
-        .block(Block::default().title("Logs (Press 'q' to quit)").borders(Borders::ALL));
+        .block(Block::default().title(log_title).borders(Borders::ALL))
+        .scroll((state.log_scroll as u16, 0));
+
     frame.render_widget(log_panel, left_column_layout[1]);
-    
-    render_charts(frame, content_layout[1], state);
 }
 
 
@@ -406,9 +489,10 @@ fn render_stats_table(frame: &mut Frame, area: Rect, state: &TuiState) {
             )
         } else {
             match phase_name {
-                "Evaluation" => last_duration.map_or("N/A".to_string(), |d| format!("{:.1?} (avg BS: {:.1})", d, state.latest_eval_avg_batch_size)),
-                "Self-Play" => last_duration.map_or("N/A".to_string(), |d| format!("{:.1?} (avg BS: {:.1})", d, state.latest_sp_avg_batch_size)),
-                _ => last_duration.map_or("N/A".to_string(), |d| format!("{:.1?}", d)),
+                "Evaluation" => last_duration.map_or("N/A".to_string(), |d| format!("{:.1?} (BS: {:.1})", d, state.latest_eval_avg_batch_size)),
+                "Validation" => last_duration.map_or("N/A".to_string(), |d| format!("{:.1?} (BS: {:.1})", d, state.latest_valid_avg_batch_size)),
+                "Self-Play" => last_duration.map_or("N/A".to_string(), |d| format!("{:.1?} (BS: {:.1})", d, state.latest_sp_avg_batch_size)),
+                _ => last_duration.map_or("N/A".to_string(), |d| format!("{:.1?} (BS: {:.1})", d, BATCH_SIZE)),
             }
         }
     };
@@ -460,7 +544,7 @@ fn render_charts(frame: &mut Frame, area: Rect, state: &TuiState) {
     let [min_x, max_x] = get_x_bounds(&[&state.policy_loss_history, &state.value_loss_history]);
     let x_labels = generate_axis_labels(min_x, max_x, 5, 0);
 
-    let y_bounds_loss = [0.5, 2.3];
+    let y_bounds_loss = [0.0, 2.3];
     let y_labels_loss = generate_axis_labels(y_bounds_loss[0], y_bounds_loss[1], 5, 1); // 5 labels, 1 decimal place
 
     let loss_chart = Chart::new(datasets_loss)
@@ -523,6 +607,30 @@ fn render_charts(frame: &mut Frame, area: Rect, state: &TuiState) {
         );
 
     frame.render_widget(elo_chart, chart_layout[1]);
+}
+
+fn render_mcts_panel(frame: &mut Frame, area: Rect, state: &mut TuiState) {
+    let chart_layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(area);
+
+    if let Some(tree_viewer_state) = &mut state.tree_viewer_state {
+        draw_board_view(frame, chart_layout[0], tree_viewer_state);
+        draw_stats_table(frame, chart_layout[1], tree_viewer_state);
+    }
+    else {
+        let msg = Paragraph::new(
+            "No MCTS tree data available.
+                \n\nA tree will be sent here after a game or validation.
+                \nPress TAB to change panel.",
+        )
+            .alignment(Alignment::Center)
+            .wrap(Wrap { trim: true })
+            .block(Block::default().title("MCTS Viewer").borders(Borders::ALL));
+
+        frame.render_widget(&msg, area);
+    }
 }
 
 fn get_x_bounds(histories: &[&VecDeque<(f64, f64)>]) -> [f64; 2] {

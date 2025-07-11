@@ -80,16 +80,16 @@ impl<B: Backend> AlphaZero<B> {
         }
 
         // --- Initialize Policy Head ---
-        // Input to linear layer is 2 channels * 7 columns * 6 rows = 84
-        let policy_conv = Conv2dConfig::new([NUM_FILTERS, 2], [1, 1]).init(&device);
-        let policy_bn = BatchNormConfig::new(2).init(&device);
-        let policy_linear = LinearConfig::new(2 * 7 * 6, 7).init(&device);
+        // Input to linear layer is 16 channels * 7 columns * 6 rows = 672
+        let policy_conv = Conv2dConfig::new([NUM_FILTERS, 16], [1, 1]).init(&device);
+        let policy_bn = BatchNormConfig::new(16).init(&device);
+        let policy_linear = LinearConfig::new(16 * 7 * 6, 7).init(&device);
 
         // --- Initialize Value Head ---
-        // Input to linear layer is 1 channel * 7 columns * 6 rows = 42
-        let value_conv = Conv2dConfig::new([NUM_FILTERS, 1], [1, 1]).init(&device);
-        let value_bn = BatchNormConfig::new(1).init(&device);
-        let value_linear_1 = LinearConfig::new(1 * 6 * 7, 64).init(&device);
+        // Input to linear layer is 8 channel * 7 columns * 6 rows = 336
+        let value_conv = Conv2dConfig::new([NUM_FILTERS, 8], [1, 1]).init(&device);
+        let value_bn = BatchNormConfig::new(8).init(&device);
+        let value_linear_1 = LinearConfig::new(8 * 6 * 7, 64).init(&device);
         let value_linear_2 = LinearConfig::new(64, 1).init(&device);
 
         Self {

@@ -1,9 +1,14 @@
-use std::io;
+use std::iter;
 
 use burn::prelude::*;
 use burn::tensor::cast::ToElement;
 use rand::{prelude::*, rng};
 use rand_distr::Dirichlet;
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::Frame;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot::channel;
 
@@ -11,7 +16,6 @@ use crate::connect4::Connect4;
 use crate::agent::AlphaZero;
 use crate::parameters::{C_PUCT, DIRICHLET_ALPHA, DIRICHLET_EPSILON, NUM_SIMULATIONS, TEMPERATURE};
 use crate::training::{InferenceRequest, InferenceResult, PriorsCache};
-use crate::viewer;
 
 #[derive(Debug, Clone)]
 pub struct MCTree {
@@ -254,10 +258,6 @@ impl MCTree {
             None => 0,
         }
     }
-
-    pub fn visualize(&self) -> io::Result<()> {
-        viewer::run_viewer(self.clone())
-    }
 }
 
 fn apply_dirichlet_noise(policy: [f32; 7]) -> [f32; 7] {
@@ -271,4 +271,205 @@ fn apply_dirichlet_noise(policy: [f32; 7]) -> [f32; 7] {
     }
 
     noisy_policy
+}
+
+/////////////////////////////////////////////////
+/// Tree Visualisation Tools
+/////////////////////////////////////////////////
+
+
+#[derive(Debug, Clone)]
+pub struct TreeViewerState {
+    tree: MCTree,
+    path_indices: Vec<usize>,
+    selected_action_index: usize,
+}
+
+impl TreeViewerState {
+    pub fn new(search_tree: MCTree) -> Self {
+        Self {
+            tree: search_tree,
+            path_indices: vec![],
+            selected_action_index: 0,
+        }
+    }
+
+    pub fn current_node(&self) -> &MCTree {
+        let mut current = &self.tree;
+        for &index in &self.path_indices {
+            current = current.nodes[index]
+                .as_ref()
+                .expect("Path contained an index to a non-existent node");
+        }
+        current
+    }
+
+    pub fn next_action(&mut self) {
+        self.selected_action_index = (self.selected_action_index + 1) % 7;
+    }
+
+    pub fn previous_action(&mut self) {
+        self.selected_action_index = (self.selected_action_index + 6) % 7;
+    }
+
+    pub fn descend(&mut self) -> bool {
+        let current_node = self.current_node();
+        if current_node.nodes[self.selected_action_index].is_some() {
+            self.path_indices.push(self.selected_action_index);
+            self.selected_action_index = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn ascend(&mut self) -> bool {
+        if let Some(last_action_index) = self.path_indices.pop() {
+            self.selected_action_index = last_action_index;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+
+pub fn draw_board_view(frame: &mut Frame, area: Rect, state: &TreeViewerState) {
+    let main_block = Block::default()
+        .title("Node Info & Board State")
+        .borders(Borders::ALL);
+    
+    let inner_area = main_block.inner(area);
+    frame.render_widget(main_block, area);
+
+    let node = state.current_node();
+    let total_visits = node.visits.iter().sum::<f32>();
+
+    let move_display = iter::once("Root".to_string()).chain(
+        state.path_indices
+            .iter()
+            .map(|i| i.to_string())
+    ).collect::<Vec<_>>().join(" → ");
+
+    let bold_style = Style::default().bold();
+
+    let board_text = node.state.to_string();
+    let board_lines: Vec<Line> = board_text.lines().map(Line::from).collect();
+    let board_height = board_lines.len() as u16;
+
+    let stats_height = 1u16;
+
+    let content_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(stats_height),
+            Constraint::Min(0),
+        ])
+        .split(inner_area);
+
+    let stats_line = Line::from(vec![
+        Span::styled("Depth: ", bold_style),
+        Span::raw(format!("{}", state.path_indices.len())),
+        Span::raw(" | "),
+        Span::styled("Total Visits: ", bold_style),
+        Span::raw(format!("{:.0}", total_visits)),
+        Span::raw(" | "),
+        Span::styled("Move Sequence: ", bold_style),
+        Span::raw(move_display),
+    ]);
+
+    let stats_paragraph = Paragraph::new(stats_line)
+        .style(Style::default().fg(Color::White))
+        .alignment(Alignment::Left)
+        .wrap(Wrap { trim: true });
+
+    frame.render_widget(stats_paragraph, content_chunks[0]);
+
+    let board_area = content_chunks[1];
+    let vertical_center_layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(0),
+            Constraint::Length(board_height),
+            Constraint::Min(0),
+        ])
+        .split(board_area);
+
+    let board_paragraph = Paragraph::new(board_lines)
+        .alignment(Alignment::Center);
+
+    frame.render_widget(board_paragraph, vertical_center_layout[1]);
+}
+
+pub fn draw_stats_table(frame: &mut Frame, area: Rect, state: &TreeViewerState) {
+    let node = state.current_node();
+    let selected_style = Style::default().add_modifier(Modifier::REVERSED);
+    
+    let header_cells = ["Move", "Visits", "Q-Value", "P-Value", "U-Value", "Max Depth", "Select Val"]
+        .iter()
+        .map(|h| Cell::from(*h).style(Style::default().fg(Color::Yellow)));
+    
+    let header = Row::new(header_cells)
+        .style(Style::new().bg(Color::DarkGray))
+        .height(1)
+        .top_margin(1)
+        .bottom_margin(1);
+
+    let total_visits = node.visits.iter().sum::<f32>() + 1.0;
+    let sqrt_total_visits = if total_visits > 0.0 { total_visits.sqrt() } else { 0.0 };
+
+    let rows = (0..7).map(|i| {
+        let q_value = if node.visits[i] > 0.0 { node.scores[i] / node.visits[i] } else { 0.0 };
+        let n_value = node.visits[i];
+        let p_value = node.policy[i];
+        let is_legal = node.moves.contains(&i);
+
+        let u_value = if is_legal && n_value >= 0.0 {
+            C_PUCT * p_value * sqrt_total_visits / (1.0 + n_value)
+        } else {
+            0.0
+        };
+
+        let max_depth = if let Some(child_node) = node.nodes[i].as_ref() {
+            child_node.max_subtree_depth()
+        } else {
+            0
+        };
+
+        let selection_value = if is_legal { q_value + u_value } else { f32::NEG_INFINITY };
+        let move_marker = if !is_legal { "x" } else if node.nodes[i].is_some() { "*" } else { " " };
+
+        let data = [
+            format!("{} {}", move_marker, i),
+            format!("{:.1}", n_value),
+            format!("{:.4}", q_value),
+            format!("{:.4}", p_value),
+            format!("{:.4}", u_value),
+            format!("{}", max_depth),
+            format!("{:.4}", selection_value),
+        ];
+        Row::new(data)
+    });
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Percentage(10), // Move
+            Constraint::Percentage(15), // Visits
+            Constraint::Percentage(15), // Q-Value
+            Constraint::Percentage(15), // P-Value
+            Constraint::Percentage(15), // U-Value
+            Constraint::Percentage(15), // Max Depth
+            Constraint::Percentage(15), // Select Val
+        ],
+    )
+    .header(header)
+    .block(Block::default().borders(Borders::ALL).title("Action Statistics (*: expanded, x: illegal, ↑/↓/←/→)"))
+    .row_highlight_style(selected_style)
+    .highlight_symbol(">> ");
+
+    let mut table_state = TableState::default();
+    table_state.select(Some(state.selected_action_index));
+
+    frame.render_stateful_widget(table, area, &mut table_state);
 }

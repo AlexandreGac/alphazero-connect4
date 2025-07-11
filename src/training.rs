@@ -1,12 +1,12 @@
 use core::time;
 use std::{collections::HashMap, sync::Arc, thread, time::Instant, vec};
 
-use burn::{module::{AutodiffModule, Module}, optim::{AdamWConfig, GradientsParams, Optimizer}, prelude::Backend, record::{FullPrecisionSettings, NamedMpkFileRecorder}, tensor::{backend::AutodiffBackend, cast::ToElement, Tensor}};
+use burn::{grad_clipping::GradientClippingConfig, module::{AutodiffModule, Module}, optim::{AdamWConfig, GradientsParams, Optimizer}, prelude::Backend, record::{FullPrecisionSettings, NamedMpkFileRecorder}, tensor::{backend::AutodiffBackend, cast::ToElement, Tensor}};
 use rand::prelude::*;
 use rand::distr::weighted::WeightedIndex;
 use tokio::{runtime, sync::{mpsc::{self, UnboundedSender}, oneshot::Sender, RwLock}, task::JoinSet};
 
-use crate::{agent::AlphaZero, connect4::Connect4, logger::{MetricUpdate, TuiLogger}, memory::ReplayBuffer, parameters::{BATCH_SIZE, LEARNING_RATE, MIN_REPLAY_SIZE, NUM_EPISODES, NUM_ITERATIONS, NUM_THREADS, NUM_TRAIN_STEPS, SEED, SKIP_VALIDATION, TEMPERATURE_ANNEALING, WEIGHT_DECAY, WIN_RATE_THRESHOLD}, ratings::compute_elo_rankings, tree::MCTree, validation::{evaluate, sample_search_tree, Player}};
+use crate::{agent::AlphaZero, connect4::Connect4, load_model, logger::{MetricUpdate, TuiLogger}, memory::{ReplayBuffer, ReplaySampleWithPrediction}, parameters::{BASE_LEARNING_RATE, BATCH_SIZE, MAX_LEARNING_RATE, MIN_REPLAY_SIZE, NUM_EPISODES, NUM_ITERATIONS, NUM_THREADS, NUM_TRAIN_STEPS, SEED, SKIP_VALIDATION, TEMPERATURE_ANNEALING, VALUE_LOSS_WEIGHT, WEIGHT_DECAY, WIN_RATE_THRESHOLD}, ratings::compute_elo_rankings, tree::MCTree, validation::{evaluate, sample_search_tree, Player}};
 
 pub struct EpisodeStep {
     pub state: Connect4,
@@ -45,10 +45,12 @@ pub fn train<B: AutodiffBackend>() {
         .build()
         .expect("Enable to build async runtime!");
 
-    let mut model = AlphaZero::<B>::new();
-    //let evaluator = load_model::<B>("artifacts/models/best_model_1_elo_650.mpk");
+    let mut model = load_model::<B>("artifacts/models/best_model_elo_716.mpk");
+    //let mut model = AlphaZero::<B>::new();
+    let evaluator = load_model::<B>("artifacts/models/best_model_elo_716.mpk");
     let recorder = NamedMpkFileRecorder::<FullPrecisionSettings>::new();
     let mut optimizer = AdamWConfig::new()
+        .with_grad_clipping(Some(GradientClippingConfig::Value(1.0)))
         .with_weight_decay(WEIGHT_DECAY)
         .init();
 
@@ -102,11 +104,11 @@ pub fn train<B: AutodiffBackend>() {
 
         let start = Instant::now();
         let mut new_model = model.clone();
-
+        
         let mut total_policy_loss = 0.0;
         let mut total_value_loss = 0.0;
 
-        for _batch_number in 0..NUM_TRAIN_STEPS {
+        for batch_number in 0..NUM_TRAIN_STEPS {
             let batch = replay_buffer.sample(BATCH_SIZE, &mut rng);
             let states = batch.iter().map(|e|
                 e.state.to_tensor::<B>()
@@ -129,6 +131,32 @@ pub fn train<B: AutodiffBackend>() {
             );
 
             let (predicted_policy_tensor, predicted_value_tensor) = new_model.forward(state_tensor);
+
+            if batch_number == 0 {
+                let predicted_policies = predicted_policy_tensor.clone().iter_dim(0).map(|p| {
+                    p.into_data()
+                        .to_vec()
+                        .unwrap()
+                        .try_into()
+                        .unwrap()
+                }).collect::<Vec<[f32; 7]>>();
+
+                let predicted_values = predicted_value_tensor.clone().iter_dim(0).map(|v| {
+                    v.into_scalar().to_f32()
+                }).collect::<Vec<f32>>();
+
+                let samples_with_predictions: Vec<ReplaySampleWithPrediction> = batch.into_iter()
+                    .zip(predicted_policies.into_iter().zip(predicted_values))
+                    .map(|(sample, (predicted_policy, predicted_value))| ReplaySampleWithPrediction {
+                        sample,
+                        predicted_policy,
+                        predicted_value
+                    })
+                    .collect();
+
+                logger.log(MetricUpdate::ReplayBufferSample(samples_with_predictions));
+            }
+
             let (policy_loss, value_loss, gradients) = compute_gradients(
                 predicted_policy_tensor, target_policy_tensor,
                 predicted_value_tensor, target_value_tensor
@@ -136,7 +164,7 @@ pub fn train<B: AutodiffBackend>() {
 
             let grads = GradientsParams::from_grads(gradients, &new_model);
             new_model = optimizer.step(
-                if iteration < 15 { LEARNING_RATE } else { LEARNING_RATE / 10.0 },
+                get_cyclical_lr(iteration),
                 new_model, grads
             );
 
@@ -153,12 +181,13 @@ pub fn train<B: AutodiffBackend>() {
         let start = Instant::now();
         let is_better = SKIP_VALIDATION || {
             let eval = runtime.block_on(
-                evaluate(&Player::MctsModel(new_model.valid()), &Player::MctsModel(model.valid()))
+                evaluate(&Player::BaseModel(new_model.valid()), &Player::BaseModel(model.valid()))
             );
 
             logger.log(MetricUpdate::ValidationFinished {
                 duration: start.elapsed(),
                 win_rate: eval.winrate,
+                avg_batch_size: eval.avg_batch_size
             });
 
             logger.log(MetricUpdate::GeneralLog(format!(
@@ -177,12 +206,12 @@ pub fn train<B: AutodiffBackend>() {
 
             let start = Instant::now();
             let players = [
-                Player::MiniMax(4),
+                Player::BaseModel(evaluator.valid()),
                 Player::BaseModel(model.valid())
             ];
             let model_index = players.len() - 1;
             let (avg_batch_size, elo_ranks, winrate_matrix) = compute_elo_rankings(
-                players, 500.0, &runtime, false
+                players, 1000.0, &runtime, false
             );
             
             logger.log(MetricUpdate::EvaluationFinished { 
@@ -219,7 +248,7 @@ fn compute_gradients<B: AutodiffBackend>(
     let difference = predicted_value - target_value.detach();
     let policy_loss = -(target_policy.detach() * predicted_policy.log()).sum_dim(1).mean();
     let value_loss = (difference.clone() * difference).mean();
-    let loss = policy_loss.clone() + value_loss.clone();
+    let loss = policy_loss.clone() + value_loss.clone() * VALUE_LOSS_WEIGHT;
 
     let policy_loss_val = policy_loss.into_scalar().to_f32();
     let value_loss_val = value_loss.into_scalar().to_f32();
@@ -354,6 +383,22 @@ pub async fn process_batch<B: Backend>(requests_batch: &mut Vec<InferenceRequest
     }
 
     batch_size
+}
+
+pub fn get_cyclical_lr(iteration: usize) -> f64 {
+    const FULL_CYCLE: usize = 20;
+    const HALF_CYCLE: usize = 10;
+
+    let current_iter_in_cycle = iteration % FULL_CYCLE;
+    let lr_range = MAX_LEARNING_RATE - BASE_LEARNING_RATE;
+
+    if current_iter_in_cycle <= HALF_CYCLE {
+        let progress = current_iter_in_cycle as f64 / HALF_CYCLE as f64;
+        BASE_LEARNING_RATE + progress * lr_range
+    } else {
+        let progress = (current_iter_in_cycle - HALF_CYCLE) as f64 / HALF_CYCLE as f64;
+        MAX_LEARNING_RATE - progress * lr_range
+    }
 }
 
 pub fn generate_symmetry(step: &EpisodeStep) -> EpisodeStep {

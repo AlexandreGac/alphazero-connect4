@@ -3,7 +3,6 @@
 mod connect4;
 mod tree;
 mod agent;
-mod viewer;
 mod training;
 mod validation;
 mod inference;
@@ -21,19 +20,18 @@ use crate::{agent::AlphaZero, inference::play_against_model, training::train};
 
 fn main() {
     /*let players = [
-        Player::Random,
-        Player::MiniMax(1),
-        Player::MiniMax(4),
-        Player::MctsModel(load_model("artifacts/legacy_4_blocks_64_filters/best_model_1_elo_650.mpk")),
-        Player::MctsModel(load_model("artifacts/models/iteration_0_elo_752.mpk")),
-        Player::MctsModel(load_model("artifacts/models/iteration_5_elo_870.mpk")),
-        Player::MctsModel(load_model("artifacts/models/iteration_12_elo_845.mpk")),
-        Player::MctsModel(load_model("artifacts/models/iteration_27_elo_976.mpk")),
-        Player::MctsModel(load_model("artifacts/models/iteration_35_elo_1003.mpk")),
-        Player::MctsModel(load_model("artifacts/models/iteration_44_elo_897.mpk")),
+        Player::MctsModel(load_model("artifacts/resnet_10/iteration_74_elo_962.mpk")),
+        Player::MctsModel(load_model("artifacts/models/best_model_elo_716.mpk")),
+        Player::MctsModel(load_model("artifacts/models/iteration_77_elo_1018.mpk")),
     ];
 
-    compute_elo_rankings::<Cuda, 10>(players, 0.0, true);
+    let runtime = runtime::Builder::new_multi_thread()
+        .worker_threads(NUM_THREADS)
+        .enable_all()
+        .build()
+        .expect("Enable to build async runtime!");
+
+    compute_elo_rankings::<Cuda, 3>(players, 1300.0, &runtime, true);
     assert!(0 == 1);*/
 
     let args: Vec<String> = env::args().collect();

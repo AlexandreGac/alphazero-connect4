@@ -330,7 +330,10 @@ async fn play_evaluation_game(player_1: &AsyncPlayer, player_2: &AsyncPlayer, nu
                         .map(|(index, _)| index)
                         .unwrap()
                 } else {
-                    let distribution = WeightedIndex::new(&policy).unwrap();
+                    let distribution = match WeightedIndex::new(&policy) {
+                        Ok(dist) => dist,
+                        Err(_) => panic!("Distribution creation failed with {policy:?}"),
+                    };
                     distribution.sample(&mut rand::rng())
                 }
             }
