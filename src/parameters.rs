@@ -10,8 +10,12 @@ pub const NUM_THREADS: usize = 8;
 
 pub const NUM_TRAIN_STEPS: usize = 40;
 pub const BATCH_SIZE: usize = 512;
-pub const BASE_LEARNING_RATE: f64 = 1e-5;
-pub const MAX_LEARNING_RATE: f64 = 1e-4;
+
+pub const BASE_LEARNING_RATE: f64 = 1e-3;
+pub const MAX_LEARNING_RATE: f64 = 1e-2;
+pub const FULL_CYCLE: usize = 20;
+pub const HALF_CYCLE: usize = 10;
+pub const DECAY_INTERVAL: usize = 60;
 
 pub const VALUE_LOSS_WEIGHT: f32 = 0.5;
 pub const WEIGHT_DECAY: f32 = 1e-4;
@@ -20,10 +24,10 @@ pub const DIRICHLET_ALPHA: f32 = 1.0;
 pub const DIRICHLET_EPSILON: f32 = 0.25;
 
 pub const TEMPERATURE_ANNEALING: usize = 12;    // 6 moves each
-pub const NUM_SIMULATIONS: usize = 128;
+pub const NUM_SIMULATIONS: usize = 256;
 pub const TEMPERATURE: f32 = 1.0;
 pub const C_PUCT: f32 = 3.0;
 
 pub const SKIP_VALIDATION: bool = true;
-pub const EVALUATION_GAMES: usize = 1000;
+pub const EVALUATION_GAMES: usize = 256;
 pub const WIN_RATE_THRESHOLD: f32 = 0.55;

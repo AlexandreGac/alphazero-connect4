@@ -54,9 +54,9 @@ pub enum MetricUpdate {
     },
     EvaluationFinished {
         duration: Duration,
-        elos: [f32; 2],
+        elos: Vec<f32>,
         avg_batch_size: f32,
-        winrate_matrix: [[f32; 2]; 2]
+        winrate_matrix: Vec<Vec<f32>>
     },
     ReplayBufferSample(Vec<ReplaySampleWithPrediction>),
     GeneralLog(String),

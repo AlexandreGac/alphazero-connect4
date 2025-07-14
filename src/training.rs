@@ -6,7 +6,7 @@ use rand::prelude::*;
 use rand::distr::weighted::WeightedIndex;
 use tokio::{runtime, sync::{mpsc::{self, UnboundedSender}, oneshot::Sender, RwLock}, task::JoinSet};
 
-use crate::{agent::AlphaZero, connect4::Connect4, load_model, logger::{MetricUpdate, TuiLogger}, memory::{ReplayBuffer, ReplaySampleWithPrediction}, parameters::{BASE_LEARNING_RATE, BATCH_SIZE, MAX_LEARNING_RATE, MIN_REPLAY_SIZE, NUM_EPISODES, NUM_ITERATIONS, NUM_THREADS, NUM_TRAIN_STEPS, SEED, SKIP_VALIDATION, TEMPERATURE_ANNEALING, VALUE_LOSS_WEIGHT, WEIGHT_DECAY, WIN_RATE_THRESHOLD}, ratings::compute_elo_rankings, tree::MCTree, validation::{evaluate, sample_search_tree, Player}};
+use crate::{agent::AlphaZero, connect4::Connect4, load_model, logger::{MetricUpdate, TuiLogger}, memory::{ReplayBuffer, ReplaySampleWithPrediction}, parameters::{BASE_LEARNING_RATE, BATCH_SIZE, DECAY_INTERVAL, FULL_CYCLE, HALF_CYCLE, MAX_LEARNING_RATE, MIN_REPLAY_SIZE, NUM_EPISODES, NUM_ITERATIONS, NUM_THREADS, NUM_TRAIN_STEPS, SEED, SKIP_VALIDATION, TEMPERATURE_ANNEALING, VALUE_LOSS_WEIGHT, WEIGHT_DECAY, WIN_RATE_THRESHOLD}, ratings::compute_elo_rankings, tree::MCTree, validation::{evaluate, sample_search_tree, Player}};
 
 pub struct EpisodeStep {
     pub state: Connect4,
@@ -45,9 +45,8 @@ pub fn train<B: AutodiffBackend>() {
         .build()
         .expect("Enable to build async runtime!");
 
-    let mut model = load_model::<B>("artifacts/models/best_model_elo_716.mpk");
-    //let mut model = AlphaZero::<B>::new();
-    let evaluator = load_model::<B>("artifacts/models/best_model_elo_716.mpk");
+    let mut model = AlphaZero::<B>::new();
+    let evaluator = load_model::<B>("artifacts/evaluator/evaluator_elo_716.mpk");
     let recorder = NamedMpkFileRecorder::<FullPrecisionSettings>::new();
     let mut optimizer = AdamWConfig::new()
         .with_grad_clipping(Some(GradientClippingConfig::Value(1.0)))
@@ -205,15 +204,16 @@ pub fn train<B: AutodiffBackend>() {
             model = new_model;
 
             let start = Instant::now();
-            let players = [
+            let players = vec![
                 Player::BaseModel(evaluator.valid()),
                 Player::BaseModel(model.valid())
             ];
             let model_index = players.len() - 1;
             let (avg_batch_size, elo_ranks, winrate_matrix) = compute_elo_rankings(
-                players, 1000.0, &runtime, false
+                players, 700.0, &runtime, false
             );
             
+            let new_elo = elo_ranks[model_index];
             logger.log(MetricUpdate::EvaluationFinished { 
                 duration: start.elapsed(),
                 elos: elo_ranks,
@@ -233,7 +233,7 @@ pub fn train<B: AutodiffBackend>() {
                 }
             }
 
-            let file_path = format!("artifacts/models/iteration_{}_elo_{:.0}.mpk", iteration, elo_ranks[model_index]);
+            let file_path = format!("artifacts/models/iteration_{}_elo_{:.0}.mpk", iteration, new_elo);
             model.clone().save_file(file_path.clone(), &recorder).expect("Unable to save model!");
         }
     }
@@ -386,18 +386,21 @@ pub async fn process_batch<B: Backend>(requests_batch: &mut Vec<InferenceRequest
 }
 
 pub fn get_cyclical_lr(iteration: usize) -> f64 {
-    const FULL_CYCLE: usize = 20;
-    const HALF_CYCLE: usize = 10;
+    let decay_factor = (iteration / DECAY_INTERVAL) as u32;
+    let decay_multiplier = 10f64.powi(-(decay_factor as i32));
+
+    let base_lr = BASE_LEARNING_RATE * decay_multiplier;
+    let max_lr = MAX_LEARNING_RATE * decay_multiplier;
 
     let current_iter_in_cycle = iteration % FULL_CYCLE;
-    let lr_range = MAX_LEARNING_RATE - BASE_LEARNING_RATE;
+    let lr_range = max_lr - base_lr;
 
     if current_iter_in_cycle <= HALF_CYCLE {
         let progress = current_iter_in_cycle as f64 / HALF_CYCLE as f64;
-        BASE_LEARNING_RATE + progress * lr_range
+        base_lr + progress * lr_range
     } else {
         let progress = (current_iter_in_cycle - HALF_CYCLE) as f64 / HALF_CYCLE as f64;
-        MAX_LEARNING_RATE - progress * lr_range
+        max_lr - progress * lr_range
     }
 }
 

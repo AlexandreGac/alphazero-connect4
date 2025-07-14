@@ -11,40 +11,92 @@ mod logger;
 mod memory;
 mod parameters;
 
-
-use std::env;
-
 use burn::prelude::*;
 use burn::{backend::{Autodiff, Cuda}, prelude::Backend, record::{FullPrecisionSettings, NamedMpkFileRecorder, Recorder}};
+use clap::{Parser, Subcommand};
+use tokio::runtime;
+
+use crate::parameters::NUM_THREADS;
+use crate::ratings::compute_elo_rankings;
+use crate::validation::Player;
 use crate::{agent::AlphaZero, inference::play_against_model, training::train};
 
+
+#[derive(Parser, Debug)]
+#[command(author, version, about = "A Rust-based AlphaZero implementation for Connect 4.", long_about = None)]
+#[command(propagate_version = true)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Train a new model from scratch
+    Train,
+    
+    /// Play against an opponent in the terminal
+    Play {
+        /// The opponent to play against. Can be a path to a model file, or one of: "Human", "MiniMax", "Random"
+        opponent: String,
+    },
+
+    /// Compute Elo ratings for a list of players
+    Elo {
+        /// Player identifiers to be rated. Can be a path to a model file, or one of: "Random", "MiniMax"
+        #[arg(required = true, num_args = 1..)]
+        players: Vec<String>,
+
+        /// The fixed Elo rating of the first player
+        #[arg(required = true, long)]
+        initial_elo: f32,
+    },
+}
+
 fn main() {
-    /*let players = [
-        Player::MctsModel(load_model("artifacts/resnet_10/iteration_74_elo_962.mpk")),
-        Player::MctsModel(load_model("artifacts/models/best_model_elo_716.mpk")),
-        Player::MctsModel(load_model("artifacts/models/iteration_77_elo_1018.mpk")),
-    ];
+    let cli = Cli::parse();
 
-    let runtime = runtime::Builder::new_multi_thread()
-        .worker_threads(NUM_THREADS)
-        .enable_all()
-        .build()
-        .expect("Enable to build async runtime!");
+    match &cli.command {
+        Commands::Train => {
+            println!("Mode: Training");
+            train::<Autodiff<Cuda>>();
+        }
 
-    compute_elo_rankings::<Cuda, 3>(players, 1300.0, &runtime, true);
-    assert!(0 == 1);*/
+        Commands::Play { opponent } => {
+            println!("Mode: Play against AI");
+            println!("Loading opponent: {}", opponent);
+            play_against_model::<Cuda>(opponent);
+        }
 
-    let args: Vec<String> = env::args().collect();
+        Commands::Elo { players, initial_elo} => {
+            println!("Mode: Compute Elo Rankings");
+            println!("Rating {} players...", players.len());
+            
+            let runtime = runtime::Builder::new_multi_thread()
+                .worker_threads(NUM_THREADS)
+                .enable_all()
+                .build()
+                .expect("Unable to build async runtime!");
 
-    if args.len() == 2 {
-        let model_path = &args[1];
-        println!("Mode: Play against AI");
-        println!("Loading model from: {}", model_path);
-        play_against_model::<Cuda>(model_path);
-    } else {
-        println!("Mode: Training");
-        println!("To play against a saved model, run: cargo run --release artifacts/models/model_name.mpk");
-        train::<Autodiff<Cuda>>();
+            let player_pool: Vec<Player<Cuda>> = players
+                .iter()
+                .map(|identifier| {
+                    println!("- Preparing player: {}", identifier);
+                    create_player(identifier)
+                })
+                .collect();
+            
+            compute_elo_rankings(player_pool, *initial_elo, &runtime, true);
+        }
+    }
+}
+
+pub fn create_player<B: Backend>(identifier: &str) -> Player<B> {
+    match identifier {
+        "Random" => Player::Random,
+        "MiniMax" => Player::MiniMax(4),
+        "Human" => panic!("A 'Human' player cannot be used in Elo computation."),
+        model_path => Player::MctsModel(load_model(model_path)),
     }
 }
 
